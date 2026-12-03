@@ -5,6 +5,7 @@ core.udev) and cancellable, and its output goes to the journal.
 """
 
 import os
+import shutil
 import sys
 import traceback
 from collections.abc import Callable, Sequence
@@ -41,10 +42,12 @@ type OkDone = Callable[[bool], None]
 type Cancellable = Gio.Cancellable
 
 
-# Absolute path, so a changed PATH cannot substitute another udevadm.
-UDEVADM = "/usr/bin/udevadm"
+# Absolute path, so a changed PATH cannot substitute another udevadm.  It is
+# resolved once from trusted configuration by configure(); until then it is
+# unset.
+UDEVADM: str = ""
 # Checked once per process by check_udevadm().
-_udevadm_available = None
+_udevadm_available: bool | None = None
 # Whether this udevadm understands `verify` (systemd 253+); None until the
 # first probe. An older udevadm exits 1 on an unknown verb exactly as it does
 # on a rule it rejects, so the verb is probed before its exit code is read as
@@ -52,12 +55,31 @@ _udevadm_available = None
 _udev_verify_supported: bool | None = None
 
 
+def configure(udevadm: str | None = None) -> None:
+    """Select the udevadm executable from trusted system configuration.
+
+    An explicit path wins; otherwise the first ``udevadm`` found on ``PATH``
+    is used.  When neither is available, :data:`UDEVADM` stays empty and
+    :func:`check_udevadm` reports the helper as unsupported.
+    """
+    global UDEVADM, _udevadm_available
+    if udevadm:
+        UDEVADM = udevadm
+    else:
+        found = shutil.which("udevadm")
+        UDEVADM = found if found is not None else ""
+    _udevadm_available = None
+
+
 def check_udevadm() -> bool:
     """Whether udevadm is available; checked once per process."""
     global _udevadm_available
     if _udevadm_available is None:
-        _udevadm_available = os.path.exists(UDEVADM)
-        print(f"udevadm at {UDEVADM}: available={_udevadm_available}", file=sys.stderr)
+        _udevadm_available = bool(UDEVADM) and os.path.exists(UDEVADM)
+        print(
+            f"udevadm at {UDEVADM or '<unset>'}: available={_udevadm_available}",
+            file=sys.stderr,
+        )
     return _udevadm_available
 
 

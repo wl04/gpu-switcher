@@ -22,7 +22,9 @@ os.environ["LC_ALL"] = "en"
 os.environ.pop("LANGUAGE", None)
 
 from gpu_switcher import detect
+from gpu_switcher.core import preference
 from gpu_switcher.core import udev as udev_rules
+from gpu_switcher.core.config import Settings
 from gpu_switcher.core.connectors import DisplayState
 
 
@@ -175,28 +177,159 @@ class IsGnomeWayland(unittest.TestCase):
 
 
 class GnomeShellPidsForUid(unittest.TestCase):
-    """Pure process-tree scan: {pid: (ppid, comm, uid)}.
+    """A shell process is identified by its executable (read from
+    /proc/<pid>/exe), never by a distribution-specific install path, and it
+    must be owned by our uid. The scoping key is the uid, not a logind
+    session leader."""
 
-    Two users: uid 1000 owns shells 200 and 300; uid 999 owns shell 400.
-    The scoping key is the uid (not a logind session leader).
-    """
+    def _build_proc_root(
+        self, root: str, procs: dict[int, tuple[str, int | None, str]]
+    ) -> dict[int, tuple[int, str, int | None]]:
+        """Create {root}/<pid>/exe -> target for each pid and return the
+        matching process tree (ppid, comm, uid). The ppid is a constant 1 and
+        is irrelevant to the identification under test."""
+        tree: dict[int, tuple[int, str, int | None]] = {}
+        for pid, (comm, uid, exe_target) in procs.items():
+            pid_dir = os.path.join(root, str(pid))
+            os.makedirs(pid_dir)
+            os.symlink(exe_target, os.path.join(pid_dir, "exe"))
+            tree[pid] = (1, comm, uid)
+        return tree
 
-    def _tree(self) -> dict[int, tuple[int, str, int | None]]:
-        return {
-            1: (0, "systemd", 0),
-            200: (1, "gnome-shell", 1000),
-            300: (1, "gnome-shell", 1000),
-            400: (1, "gnome-shell", 999),
-        }
+    def test_identifies_by_executable_basename_not_install_path(self) -> None:
+        # Both pids run the same binary from two different install paths; the
+        # identification is by basename, so both are found regardless of path.
+        with tempfile.TemporaryDirectory() as root:
+            tree = self._build_proc_root(
+                root,
+                {
+                    200: ("gnome-shell", 1000, "/usr/libexec/gnome-shell"),
+                    300: ("gnome-shell", 1000, "/usr/bin/gnome-shell"),
+                },
+            )
+            self.assertEqual(
+                detect.gnome_shell_pids_for_uid(tree, 1000, root), [200, 300]
+            )
 
-    def test_gnome_shell_pids_for_uid_collects_only_that_users_shells(self) -> None:
-        self.assertEqual(
-            detect.gnome_shell_pids_for_uid(self._tree(), 1000), [200, 300]
-        )
+    def test_collects_only_that_users_shells(self) -> None:
+        # Two users: uid 1000 owns shells 200 and 300; uid 999 owns shell 400.
+        with tempfile.TemporaryDirectory() as root:
+            tree = self._build_proc_root(
+                root,
+                {
+                    1: ("systemd", 0, "/usr/lib/systemd/systemd"),
+                    200: ("gnome-shell", 1000, "/usr/bin/gnome-shell"),
+                    300: ("gnome-shell", 1000, "/usr/bin/gnome-shell"),
+                    400: ("gnome-shell", 999, "/usr/bin/gnome-shell"),
+                },
+            )
+            self.assertEqual(
+                detect.gnome_shell_pids_for_uid(tree, 1000, root), [200, 300]
+            )
 
-    def test_gnome_shell_pids_for_uid_excludes_pids_with_unknown_uid(self) -> None:
-        tree = {200: (1, "gnome-shell", None), 400: (1, "gnome-shell", 1000)}
-        self.assertEqual(detect.gnome_shell_pids_for_uid(tree, 1000), [400])
+    def test_excludes_pids_with_unknown_uid(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            tree = self._build_proc_root(
+                root,
+                {
+                    200: ("gnome-shell", None, "/usr/bin/gnome-shell"),
+                    400: ("gnome-shell", 1000, "/usr/bin/gnome-shell"),
+                },
+            )
+            self.assertEqual(detect.gnome_shell_pids_for_uid(tree, 1000, root), [400])
+
+    def test_ignores_a_process_whose_executable_is_not_gnome_shell(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            tree = self._build_proc_root(
+                root,
+                {
+                    200: ("gnome-shell", 1000, "/usr/bin/gnome-shell"),
+                    250: ("gnome-shell", 1000, "/usr/bin/gnome-shell-badged"),
+                },
+            )
+            self.assertEqual(detect.gnome_shell_pids_for_uid(tree, 1000, root), [200])
+
+    def test_matches_gnome_shell_even_when_comm_is_truncated(self) -> None:
+        # The kernel truncates comm to 15 characters; identification must not
+        # depend on the comm matching the full name.
+        with tempfile.TemporaryDirectory() as root:
+            tree = self._build_proc_root(
+                root,
+                {200: ("gnome-she", 1000, "/usr/bin/gnome-shell")},
+            )
+            self.assertEqual(detect.gnome_shell_pids_for_uid(tree, 1000, root), [200])
+
+    def test_unreadable_exe_is_never_matched(self) -> None:
+        # pid 200 has no readable /proc/<pid>/exe, so it cannot be identified
+        # and is skipped; there is no comm fallback.
+        with tempfile.TemporaryDirectory() as root:
+            tree: dict[int, tuple[int, str, int | None]] = {
+                200: (1, "gnome-shell", 1000),
+                400: (1, "gnome-shell", 1000),
+            }
+            pid_dir = os.path.join(root, "400")
+            os.makedirs(pid_dir)
+            os.symlink("/usr/bin/gnome-shell", os.path.join(pid_dir, "exe"))
+            self.assertEqual(detect.gnome_shell_pids_for_uid(tree, 1000, root), [400])
+
+    def test_matches_a_configured_wrapped_basename(self) -> None:
+        # NixOS wraps gnome-shell, so the running image is the runwrapper; the
+        # configured basename names that wrapper rather than the clean name.
+        with tempfile.TemporaryDirectory() as root:
+            tree = self._build_proc_root(
+                root,
+                {
+                    2958: (
+                        ".gnome-shell-wr",
+                        1000,
+                        "/nix/store/abc-gnome-shell/bin/.gnome-shell-wrapped",
+                    ),
+                },
+            )
+            self.assertEqual(
+                detect.gnome_shell_pids_for_uid(
+                    tree, 1000, root, shell_exe=".gnome-shell-wrapped"
+                ),
+                [2958],
+            )
+
+    def test_default_name_does_not_match_a_wrapped_shell(self) -> None:
+        # Under the conventional name a wrapped shell is not matched, so a
+        # distro that does not configure shell_exe is unchanged.
+        with tempfile.TemporaryDirectory() as root:
+            tree = self._build_proc_root(
+                root,
+                {
+                    2958: (
+                        ".gnome-shell-wr",
+                        1000,
+                        "/nix/store/abc-gnome-shell/bin/.gnome-shell-wrapped",
+                    ),
+                },
+            )
+            self.assertEqual(detect.gnome_shell_pids_for_uid(tree, 1000, root), [])
+
+
+class ExeBasename(unittest.TestCase):
+    """_exe_basename reads /proc/<pid>/exe and reports only the basename: the
+    identity of a binary, independent of the distro-specific install path."""
+
+    def test_returns_the_basename_of_the_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            pid_dir = os.path.join(root, "42")
+            os.makedirs(pid_dir)
+            os.symlink("/usr/libexec/gnome-shell", os.path.join(pid_dir, "exe"))
+            self.assertEqual(detect._exe_basename(42, root), "gnome-shell")
+
+    def test_returns_none_when_the_exe_symlink_is_missing(self) -> None:
+        # The pid dir exists but has no readable exe link: yield None, not raise.
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "42"))
+            self.assertIsNone(detect._exe_basename(42, root))
+
+    def test_returns_none_when_the_pid_directory_is_gone(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            self.assertIsNone(detect._exe_basename(999999, root))
 
 
 class ProcessTree(unittest.TestCase):
@@ -356,6 +489,16 @@ class RunningPrimary(unittest.TestCase):
     def _stub(self, **kwargs: Any) -> Any:
         return mock.patch("gpu_switcher.detect.subprocess.run", **kwargs)
 
+    def _exe(self, *shell_pids: int) -> Any:
+        """Executable-identity stand-in: reports the gnome-shell basename
+        exactly for the given pids, mirroring a live /proc/<pid>/exe scan."""
+        shell = set(shell_pids)
+        return mock.patch.object(
+            detect,
+            "_exe_basename",
+            side_effect=lambda pid, *_a: "gnome-shell" if pid in shell else "other",
+        )
+
     def test_running_primary_returns_card_when_journal_has_selection_line(self) -> None:
         result = subprocess.CompletedProcess(
             args=[],
@@ -366,11 +509,37 @@ class RunningPrimary(unittest.TestCase):
         with (
             self._stub(return_value=result),
             mock.patch.object(detect, "_process_tree", return_value=self._TREE),
+            self._exe(200),
             mock.patch("os.getuid", return_value=1000),
         ):
             card, error = detect.running_primary()
         self.assertEqual(card, "card2")
         self.assertIsNone(error)
+
+    def test_running_primary_matches_a_configured_wrapped_basename(self) -> None:
+        # NixOS wraps gnome-shell; the configured basename is the runwrapper,
+        # and the journal scoped to it yields the running primary.
+        result = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout="noise\nGPU /dev/dri/card0 selected primary given udev rule\n",
+            stderr="",
+        )
+        wrapped = mock.patch.object(
+            detect,
+            "_exe_basename",
+            side_effect=lambda pid, *_a: (
+                ".gnome-shell-wrapped" if pid == 200 else "other"
+            ),
+        )
+        with (
+            self._stub(return_value=result),
+            mock.patch.object(detect, "_process_tree", return_value=self._TREE),
+            wrapped,
+            mock.patch("os.getuid", return_value=1000),
+        ):
+            card, error = detect.running_primary(shell_exe=".gnome-shell-wrapped")
+        self.assertEqual((card, error), ("card0", None))
 
     def test_running_primary_scopes_by_uid_without_logind(self) -> None:
         # Two gnome-shell pids from two users; only ours (uid 1000) may
@@ -389,6 +558,7 @@ class RunningPrimary(unittest.TestCase):
         with (
             self._stub(return_value=result) as run,
             mock.patch.object(detect, "_process_tree", return_value=tree),
+            self._exe(200, 600),
             mock.patch("os.getuid", return_value=1000),
         ):
             card, error = detect.running_primary()
@@ -413,6 +583,7 @@ class RunningPrimary(unittest.TestCase):
         with (
             self._stub(return_value=result) as run,
             mock.patch.object(detect, "_process_tree", return_value=self._TREE),
+            self._exe(200),
             mock.patch("os.getuid", return_value=1000),
         ):
             card, error = detect.running_primary()
@@ -439,6 +610,7 @@ class RunningPrimary(unittest.TestCase):
         with (
             self._stub(side_effect=[denied, found]) as run,
             mock.patch.object(detect, "_process_tree", return_value=self._TREE),
+            self._exe(200),
             mock.patch("os.getuid", return_value=1000),
         ):
             card, error = detect.running_primary()
@@ -464,6 +636,7 @@ class RunningPrimary(unittest.TestCase):
         with (
             self._stub(side_effect=[quiet, found]),
             mock.patch.object(detect, "_process_tree", return_value=self._TREE),
+            self._exe(200),
             mock.patch("os.getuid", return_value=1000),
         ):
             card, error = detect.running_primary()
@@ -477,6 +650,7 @@ class RunningPrimary(unittest.TestCase):
         with (
             self._stub(return_value=quiet) as run,
             mock.patch.object(detect, "_process_tree", return_value=self._TREE),
+            self._exe(200),
             mock.patch("os.getuid", return_value=1000),
             mock.patch.object(detect, "process_start_time", return_value=float(start)),
         ):
@@ -504,6 +678,7 @@ class RunningPrimary(unittest.TestCase):
         with (
             self._stub(side_effect=[denied, quiet]),
             mock.patch.object(detect, "_process_tree", return_value=self._TREE),
+            self._exe(200),
             mock.patch("os.getuid", return_value=1000),
         ):
             card, error = detect.running_primary()
@@ -523,6 +698,7 @@ class RunningPrimary(unittest.TestCase):
         with (
             self._stub(return_value=result) as run,
             mock.patch.object(detect, "_process_tree", return_value=self._TREE),
+            self._exe(200),
             mock.patch("os.getuid", return_value=1000),
         ):
             card, error = detect.running_primary()
@@ -541,6 +717,7 @@ class RunningPrimary(unittest.TestCase):
         with (
             self._stub(return_value=result),
             mock.patch.object(detect, "_process_tree", return_value=self._TREE),
+            self._exe(200),
             mock.patch("os.getuid", return_value=1000),
         ):
             card, error = detect.running_primary()
@@ -551,6 +728,7 @@ class RunningPrimary(unittest.TestCase):
         with (
             self._stub(side_effect=FileNotFoundError("journalctl")),
             mock.patch.object(detect, "_process_tree", return_value=self._TREE),
+            self._exe(200),
             mock.patch("os.getuid", return_value=1000),
         ):
             card, error = detect.running_primary()
@@ -566,6 +744,7 @@ class RunningPrimary(unittest.TestCase):
         with (
             self._stub(return_value=result),
             mock.patch.object(detect, "_process_tree", return_value=self._TREE),
+            self._exe(200),
             mock.patch("os.getuid", return_value=1000),
         ):
             card, error = detect.running_primary()
@@ -583,6 +762,7 @@ class RunningPrimary(unittest.TestCase):
         }
         with (
             mock.patch.object(detect, "_process_tree", return_value=tree),
+            self._exe(600),
             self._stub() as run,
             mock.patch("os.getuid", return_value=1000),
         ):
@@ -604,6 +784,7 @@ class RunningPrimary(unittest.TestCase):
         }
         with (
             mock.patch.object(detect, "_process_tree", return_value=tree),
+            self._exe(200, 300),
             self._stub() as run,
             mock.patch("os.getuid", return_value=1000),
         ):
@@ -611,6 +792,33 @@ class RunningPrimary(unittest.TestCase):
         self.assertIsNone(card)
         self.assertIsNone(error)
         run.assert_not_called()
+
+
+class JournalArgv(unittest.TestCase):
+    """_journal_argv scopes the query to one process via _PID (unique per
+    boot); it never names a distro-specific executable path."""
+
+    def test_user_journal_query_is_scoped_to_the_pid(self) -> None:
+        argv = detect._journal_argv(pid=200, since=None, user_journal=True)
+        self.assertEqual(
+            argv, ["journalctl", "--user", "-b", "-q", "_PID=200", "-o", "cat"]
+        )
+
+    def test_system_journal_query_omits_the_user_flag(self) -> None:
+        argv = detect._journal_argv(pid=200, since=None, user_journal=False)
+        self.assertEqual(argv, ["journalctl", "-b", "-q", "_PID=200", "-o", "cat"])
+
+    def test_query_is_bounded_to_since_when_given(self) -> None:
+        argv = detect._journal_argv(
+            pid=200, since="2026-11-30 10:00:00", user_journal=True
+        )
+        self.assertIn("--since", argv)
+        self.assertEqual(argv[argv.index("--since") + 1], "2026-11-30 10:00:00")
+
+    def test_query_never_names_an_executable_path(self) -> None:
+        argv = detect._journal_argv(pid=200, since=None, user_journal=True)
+        self.assertNotIn("/usr/bin/gnome-shell", argv)
+        self.assertNotIn("gnome-shell", argv)
 
 
 class DetectClassFilter(unittest.TestCase):
@@ -817,3 +1025,92 @@ class ConfiguredTagApplied(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DetectSettings(unittest.TestCase):
+    """detect() reads the managed rule from the configured rule directory,
+    so the front-end reports the same rule the privileged helper writes."""
+
+    def test_detect_uses_the_configured_rule_dir(self) -> None:
+        import tempfile
+
+        from gpu_switcher.core.config import Settings
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch("os.listdir", return_value=[]),
+            mock.patch("gpu_switcher.detect.lspci_names", return_value={}),
+            mock.patch(
+                "gpu_switcher.detect.running_primary", return_value=(None, None)
+            ),
+            mock.patch(
+                "gpu_switcher.detect.managed_rule_status",
+                return_value=(detect.RuleState.ABSENT, None),
+            ) as status,
+            mock.patch(
+                "gpu_switcher.detect.scan_rules", return_value=udev_rules.RuleScan()
+            ) as scan,
+            mock.patch("gpu_switcher.detect.gnome_wayland_session", return_value=False),
+        ):
+            rule_dir = f"{tmp}/rules.d"
+            result = detect.detect(Settings(state_dir=tmp, rule_dir=rule_dir))
+        rule = f"{rule_dir}/61-mutter-primary-gpu.rules"
+        self.assertEqual(result.managed_rule, rule)
+        status.assert_called_once_with(rule)
+        scan.assert_called_once_with(managed_rule=rule)
+
+
+class DetectPreferencePci(unittest.TestCase):
+    """The saved preference is read into the snapshot leniently: a broken file
+    shows no saved choice instead of breaking the snapshot."""
+
+    PCI = "0000:03:00.0"
+
+    def _detect(self, state_dir: str) -> detect.Detection:
+        with (
+            mock.patch("os.listdir", return_value=[]),
+            mock.patch("gpu_switcher.detect.lspci_names", return_value={}),
+            mock.patch(
+                "gpu_switcher.detect.running_primary", return_value=(None, None)
+            ),
+            mock.patch(
+                "gpu_switcher.detect.managed_rule_status",
+                return_value=(detect.RuleState.ABSENT, None),
+            ),
+            mock.patch(
+                "gpu_switcher.detect.scan_rules", return_value=udev_rules.RuleScan()
+            ),
+            mock.patch("gpu_switcher.detect.gnome_wayland_session", return_value=False),
+        ):
+            return detect.detect(
+                Settings(state_dir=state_dir, rule_dir=f"{state_dir}/rules.d")
+            )
+
+    def _write_preference(self, state_dir: str, content: str) -> None:
+        with open(preference.preference_path(state_dir), "w", encoding="utf-8") as f:
+            f.write(content)
+
+    def test_detect_reads_the_saved_preference(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir:
+            self._write_preference(state_dir, preference.format_preference(self.PCI))
+            result = self._detect(state_dir)
+        self.assertEqual(result.preference_pci, self.PCI)
+
+    def test_detect_reports_no_preference_when_the_file_is_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir:
+            result = self._detect(state_dir)
+        self.assertIsNone(result.preference_pci)
+
+    def test_detect_reports_no_preference_when_the_pci_is_invalid(self) -> None:
+        # Valid TOML, but the stored address is not a real PCI address.
+        with tempfile.TemporaryDirectory() as state_dir:
+            self._write_preference(state_dir, 'pci = "not-a-pci"\n')
+            result = self._detect(state_dir)
+        self.assertIsNone(result.preference_pci)
+
+    def test_detect_reports_no_preference_when_the_file_is_not_toml(self) -> None:
+        # A corrupt file: valid text but not parseable TOML.
+        with tempfile.TemporaryDirectory() as state_dir:
+            self._write_preference(state_dir, 'pci = "unterminated\n')
+            result = self._detect(state_dir)
+        self.assertIsNone(result.preference_pci)

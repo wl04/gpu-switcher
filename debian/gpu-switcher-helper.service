@@ -14,3 +14,5 @@ ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectSystem=strict
 ReadWritePaths=/etc/udev/rules.d
+# The state directory holds the persistent GPU preference the helper writes.
+ReadWritePaths=/var/lib/gpu-switcher

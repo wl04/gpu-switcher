@@ -11,14 +11,19 @@ command line itself was wrong, 1 when nothing could be read.
 """
 
 import io
+import os
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from gpu_switcher import cli, detect, gpu_state, i18n, state
+from gpu_switcher.core import preference
+from gpu_switcher.core.config import Settings
 from gpu_switcher.core.connectors import DisplayState
-from gpu_switcher.core.udev import MANAGED_RULE
+from gpu_switcher.core.gpu import rule_text
+from gpu_switcher.core.udev import MANAGED_RULE, managed_rule_path
 
 CARD1 = "card1"
 CARD2 = "card2"
@@ -416,6 +421,236 @@ class VersionSource(unittest.TestCase):
             "version"
         ]
         self.assertEqual(gpu_switcher.__version__, declared)
+
+
+RESTORE_PCI = CARD1_PCI
+RESTORE_VENDOR = "0x1002"
+RESTORE_DEVICE = "0x7550"
+
+
+class ParseWriteCommands(unittest.TestCase):
+    """The root write commands parse like the read-only ones."""
+
+    def test_parse_args_recognises_the_root_write_commands(self) -> None:
+        for name in ("restore", "reset"):
+            with self.subTest(command=name):
+                self.assertEqual(cli.parse_args(["gpu-switcher", name]).command, name)
+
+
+class RestoreResetBase(unittest.TestCase):
+    """Shared fixture for the root restore/reset commands.
+
+    The commands are preference-driven: restore writes the managed rule from the
+    saved preference (migrating a rule-only install), reset removes both. Paths
+    point at a private directory and udevadm is never actually run.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="gpu-switcher-cli-")
+        self.addCleanup(self._tmp.cleanup)
+        self.state_dir = os.path.join(self._tmp.name, "state")
+        self.rule_dir = os.path.join(self._tmp.name, "rules")
+        os.makedirs(self.state_dir)
+        os.makedirs(self.rule_dir)
+        self.settings = Settings(
+            state_dir=self.state_dir, rule_dir=self.rule_dir, udevadm="udevadm"
+        )
+        self.rule = managed_rule_path(self.rule_dir)
+        self.pref = preference.preference_path(self.state_dir)
+        self.out = io.StringIO()
+        self.err = io.StringIO()
+
+    @property
+    def expected_rule(self) -> str:
+        return rule_text(RESTORE_PCI, RESTORE_VENDOR, RESTORE_DEVICE)
+
+    def _save_preference(self, pci: str = RESTORE_PCI) -> None:
+        with open(self.pref, "w", encoding="utf-8") as f:
+            f.write(preference.format_preference(pci))
+
+    def _write_rule(self, text: str) -> None:
+        with open(self.rule, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def _run_restore(
+        self,
+        vendor: str = RESTORE_VENDOR,
+        device: str = RESTORE_DEVICE,
+        ids: tuple[str, str] | None = (RESTORE_VENDOR, RESTORE_DEVICE),
+        udev_ok: bool = True,
+        udev_detail: str = "",
+    ) -> int:
+        with (
+            mock.patch.object(cli, "read_pci_ids", return_value=ids),
+            mock.patch.object(cli, "_run_udev", return_value=(udev_ok, udev_detail)),
+            mock.patch("os.chown"),
+        ):
+            return cli.cmd_restore(self.settings, self.out, self.err)
+
+    def _run_reset(self, udev_ok: bool = True, udev_detail: str = "") -> int:
+        with (
+            mock.patch.object(cli, "_run_udev", return_value=(udev_ok, udev_detail)),
+            mock.patch("os.chown"),
+        ):
+            return cli.cmd_reset(self.settings, self.out, self.err)
+
+    def _rule_text(self) -> str | None:
+        try:
+            with open(self.rule, encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def _preference(self) -> str | None:
+        return preference.read_preference(self.pref)
+
+    def _backups_exist(self) -> bool:
+        return any(
+            name.startswith("61-mutter-primary-gpu.rules.")
+            for name in os.listdir(self.rule_dir)
+        )
+
+
+class RestoreCommand(RestoreResetBase):
+    """What `restore` writes to disk, and how it reports each situation."""
+
+    def test_restore_writes_rule_when_it_is_absent(self) -> None:
+        self._save_preference()
+        code = self._run_restore()
+        self.assertEqual(code, 0)
+        self.assertIn(f"Managed rule written for {RESTORE_PCI}.", self.out.getvalue())
+        self.assertIn("Udev rules reloaded.", self.out.getvalue())
+        self.assertEqual(self._rule_text(), self.expected_rule)
+
+    def test_restore_is_idempotent_when_the_rule_already_matches(self) -> None:
+        self._save_preference()
+        self._write_rule(self.expected_rule)
+        code = self._run_restore()
+        self.assertEqual(code, 0)
+        self.assertIn(
+            f"Managed rule already set for {RESTORE_PCI}; nothing to write.",
+            self.out.getvalue(),
+        )
+        self.assertEqual(self._rule_text(), self.expected_rule)
+
+    def test_restore_replaces_a_stale_rule_and_keeps_a_backup(self) -> None:
+        self._save_preference()
+        stale = rule_text(CARD2_PCI, RESTORE_VENDOR, RESTORE_DEVICE)
+        self._write_rule(stale)
+        code = self._run_restore()
+        self.assertEqual(code, 0)
+        out = self.out.getvalue()
+        self.assertIn(f"Managed rule replaced for {RESTORE_PCI}", out)
+        self.assertIn("backup:", out)
+        self.assertEqual(self._rule_text(), self.expected_rule)
+        self.assertTrue(self._backups_exist())
+
+    def test_restore_migrates_from_a_rule_only_install(self) -> None:
+        self._write_rule(self.expected_rule)
+        code = self._run_restore()
+        self.assertEqual(code, 0)
+        self.assertIn(
+            f"Preference {RESTORE_PCI} adopted from the managed rule.",
+            self.out.getvalue(),
+        )
+        self.assertEqual(self._preference(), RESTORE_PCI)
+        self.assertIn(
+            f"Managed rule already set for {RESTORE_PCI}; nothing to write.",
+            self.out.getvalue(),
+        )
+
+    def test_restore_refuses_a_rule_that_is_not_in_its_format(self) -> None:
+        self._save_preference()
+        self._write_rule('SUBSYSTEM=="drm", TAG+="foreign-tag"\n')
+        code = self._run_restore()
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "the managed rule is not in gpu-switcher's format",
+            self.err.getvalue(),
+        )
+        # The foreign rule is left exactly as found.
+        self.assertEqual(self._rule_text(), 'SUBSYSTEM=="drm", TAG+="foreign-tag"\n')
+
+    def test_restore_says_nothing_to_restore_when_there_is_no_preference(self) -> None:
+        code = self._run_restore()
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "No GPU preference saved; nothing to restore.", self.out.getvalue()
+        )
+        self.assertIsNone(self._rule_text())
+
+    def test_restore_reports_when_the_gpu_is_not_present(self) -> None:
+        self._save_preference()
+        code = self._run_restore(ids=None)
+        self.assertEqual(code, 1)
+        self.assertIn("restore: cannot read the PCI ids", self.err.getvalue())
+        self.assertIsNone(self._rule_text())
+
+    def test_restore_reports_when_the_udev_reload_fails(self) -> None:
+        self._save_preference()
+        code = self._run_restore(udev_ok=False, udev_detail="boom")
+        self.assertEqual(code, 1)
+        self.assertIn("udevadm reload-rules failed", self.err.getvalue())
+        self.assertIn("boom", self.err.getvalue())
+        # The rule itself was written before the reload was attempted.
+        self.assertEqual(self._rule_text(), self.expected_rule)
+
+
+class ResetCommand(RestoreResetBase):
+    """What `reset` removes, and how it reports each situation."""
+
+    def test_reset_removes_the_rule_and_preference(self) -> None:
+        self._save_preference()
+        self._write_rule(self.expected_rule)
+        code = self._run_reset()
+        self.assertEqual(code, 0)
+        out = self.out.getvalue()
+        self.assertIn("Managed rule removed", out)
+        self.assertIn("backup:", out)
+        self.assertIn("Preference removed.", out)
+        self.assertIn("Udev rules reloaded.", out)
+        self.assertIsNone(self._rule_text())
+        self.assertIsNone(self._preference())
+        self.assertTrue(self._backups_exist())
+
+    def test_reset_says_already_auto_when_there_is_no_rule(self) -> None:
+        self._save_preference()
+        code = self._run_reset()
+        self.assertEqual(code, 0)
+        self.assertIn("No managed rule; already automatic.", self.out.getvalue())
+        self.assertIn("Preference removed.", self.out.getvalue())
+        self.assertIsNone(self._preference())
+
+    def test_reset_refuses_a_symlinked_rule(self) -> None:
+        target = os.path.join(self.rule_dir, "elsewhere.rules")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(self.expected_rule)
+        os.symlink(target, self.rule)
+        code = self._run_reset()
+        self.assertEqual(code, 1)
+        self.assertIn("reset: the managed rule is a symlink", self.err.getvalue())
+        # The target is left in place.
+        self.assertTrue(os.path.exists(target))
+
+
+class RestoreResetRootGate(unittest.TestCase):
+    """restore/reset are the only commands that change anything, and only root may."""
+
+    def _run(self, command: str) -> tuple[int, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("os.geteuid", return_value=1000):
+            code = cli.run(["gpu-switcher", command], stdout=out, stderr=err)
+        return code, err.getvalue()
+
+    def test_run_restore_refuses_a_non_root_caller(self) -> None:
+        code, err = self._run("restore")
+        self.assertEqual(code, 1)
+        self.assertIn("must be run as root", err)
+
+    def test_run_reset_refuses_a_non_root_caller(self) -> None:
+        code, err = self._run("reset")
+        self.assertEqual(code, 1)
+        self.assertIn("must be run as root", err)
 
 
 if __name__ == "__main__":

@@ -264,3 +264,9 @@ msgstr "The selected GPU is no longer detected; re-checking…"
 
 msgid "The managed udev rule could not be interpreted, so the configured GPU is unknown (this is not automatic selection). Apply a preference to replace or remove it."
 msgstr "The managed udev rule could not be interpreted, so the configured GPU is unknown (this is not automatic selection). Apply a preference to replace or remove it."
+
+msgid "Saved preference: %s (apply it to update the udev rule)."
+msgstr "Saved preference: %s (apply it to update the udev rule)."
+
+msgid "The switch could not be completed; the previous state was restored."
+msgstr "The switch could not be completed; the previous state was restored."

@@ -25,20 +25,29 @@ type Translator = Callable[[str], str]
 INSTALLED_LOCALE_DIR = "/usr/share/gpu-switcher/locale"
 
 
-def localedirs() -> list[str]:
-    """Catalog directories to consult: the installed tree, then this checkout's.
+def localedirs(locale_dir: str | None = None) -> list[str]:
+    """Catalog directories to consult: configured, installed, then this checkout.
 
     Only these are ever consulted, and a language is combined with them as a
     path component — so a language supplied by someone else must already be a
     plain code (the helper checks that in normalize_locale).
     """
-    dirs = [INSTALLED_LOCALE_DIR]
+    dirs: list[str] = []
+    if locale_dir:
+        dirs.append(locale_dir)
+    dirs.append(INSTALLED_LOCALE_DIR)
     src = os.path.abspath(
         os.path.join(os.path.dirname(__file__), "..", "..", "data", "locale")
     )
     if os.path.isdir(src):
         dirs.append(src)
-    return dirs
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for directory in dirs:
+        if directory not in seen:
+            seen.add(directory)
+            deduped.append(directory)
+    return deduped
 
 
 def _requested_language() -> str:
@@ -61,10 +70,10 @@ def _requested_language() -> str:
     return "en"
 
 
-def _make_gettext() -> Translator:
+def _make_gettext(locale_dir: str | None = None) -> Translator:
     # languages=None: gettext resolves the language from the environment.
     # Try each directory in turn, then fall back to identity (English).
-    for localedir in localedirs():
+    for localedir in localedirs(locale_dir):
         try:
             return gettext.translation(
                 APP_NAME, localedir, languages=None, fallback=False
@@ -72,6 +81,12 @@ def _make_gettext() -> Translator:
         except OSError:
             continue
     return gettext.translation(APP_NAME, None, languages=["en"], fallback=True).gettext
+
+
+def configure(locale_dir: str | None) -> None:
+    """Rebind the module-level translator for a configured locale directory."""
+    global _
+    _ = _make_gettext(locale_dir)
 
 
 _ = _make_gettext()

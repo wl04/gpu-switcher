@@ -16,6 +16,7 @@ whose communicate_async callback fires immediately.
 import contextlib
 import io
 import os
+import sys
 import tempfile
 import unittest
 from typing import Any
@@ -28,8 +29,9 @@ gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
 
 from gpu_switcher import bus, i18n
-from gpu_switcher.core import gpu
+from gpu_switcher.core import gpu, preference
 from gpu_switcher.core import udev as udev_rules
+from gpu_switcher.core.config import SettingsError
 from gpu_switcher.helper import auth, rule_store, service
 from gpu_switcher.helper import udev as hud
 from gpu_switcher.helper.auth import AuthStatus
@@ -148,6 +150,8 @@ def _invocation(sender: str = ":1.42") -> Any:
         get_message=mock.Mock(return_value=message),
     )
 
+
+hud.configure("udevadm")
 
 RELOAD_ARGV = (hud.UDEVADM, "control", "--reload-rules")
 TRIGGER_ARGV = (hud.UDEVADM, "trigger", "--subsystem-match=drm", "--settle")
@@ -1364,6 +1368,7 @@ class SetPrimaryTransactionBase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.rules_dir = self._tmp.name
         self.rule = os.path.join(self.rules_dir, "61-mutter-primary-gpu.rules")
+        self.pref = os.path.join(self._tmp.name, "preference.toml")
         self.started: list[list[str]] = []
         service._operation_in_progress = False
 
@@ -1383,6 +1388,7 @@ class SetPrimaryTransactionBase(unittest.TestCase):
             _fake_udev(results, self.started),
             _verify_capability(verify_verb),
             mock.patch.object(rule_store, "MANAGED_RULE", self.rule),
+            mock.patch.object(rule_store, "PREFERENCE_PATH", self.pref),
             mock.patch.object(
                 auth, "authorize", _fake_authorize(AuthStatus.AUTHORIZED, "")
             ),
@@ -1459,13 +1465,23 @@ class SetPrimaryTransaction(SetPrimaryTransactionBase):
     ) -> None:
         # core.udev sizes the client's D-Bus timeout from this step count: a
         # step added without the budget would make the app give up on a helper
-        # that is still working.
-        self._run_set_primary(
-            {(hud.UDEVADM, "verify", "*"): {"rc": 0}, **_ok_results("card1")}
-        )
+        # that is still working. The worst case is verify + the full refresh
+        # chain (reload, trigger, tag check) that then fails, plus the card-less
+        # rollback refresh (reload, trigger) that re-syncs udev.
+        results: dict[Any, dict[str, Any]] = {
+            (hud.UDEVADM, "verify", "*"): {"rc": 0},
+            RELOAD_ARGV: {"rc": 0},
+            TRIGGER_ARGV: {"rc": 0},
+            # No mutter tag -> the tag check fails -> the refresh reports FAILED,
+            # which triggers the rollback refresh.
+            _info_argv("card1"): {"rc": 0, "out": "CURRENT_TAGS=:seat:\n"},
+        }
+        self._run_set_primary(results)
 
         verbs = [argv[1] for argv in self.started if argv[0] == hud.UDEVADM]
-        self.assertEqual(verbs, ["verify", "control", "trigger", "info"])
+        self.assertEqual(
+            verbs, ["verify", "control", "trigger", "info", "control", "trigger"]
+        )
         self.assertEqual(len(verbs), udev_rules.SET_PRIMARY_STEP_COUNT)
 
     def test_set_primary_does_not_rename_when_backup_fails(self) -> None:
@@ -1489,7 +1505,16 @@ class SetPrimaryTransaction(SetPrimaryTransactionBase):
             (hud.UDEVADM, "verify", "*"): {"rc": 0},
             **_ok_results("card1"),
         }
-        with mock.patch.object(os, "rename", side_effect=OSError("boom")):
+        # Fail only the rule's rename: the preference's atomic rename now runs
+        # first and must still succeed for this to exercise the rule path.
+        real_rename = os.rename
+
+        def rename_rule_only(*args, **kwargs):
+            if len(args) >= 2 and args[1] == self.rule:
+                raise OSError("boom")
+            return real_rename(*args, **kwargs)
+
+        with mock.patch.object(os, "rename", side_effect=rename_rule_only):
             ok, message, backup, refresh_ok = self._run_set_primary(results)
         self.assertEqual(
             (ok, message, backup, refresh_ok),
@@ -1533,6 +1558,63 @@ class SetPrimaryTransaction(SetPrimaryTransactionBase):
         self.assertEqual(len(backups), rule_store.BACKUP_KEEP)
         self.assertIn(os.path.basename(backup), backups)
 
+    def test_set_primary_restores_rule_and_preference_when_refresh_fails(self) -> None:
+        # A switch whose udev refresh fails must leave the system exactly as it
+        # was: the previous rule and the previous preference come back, and a
+        # card-less rollback refresh re-syncs udev afterwards.
+        old_rule = 'SUBSYSTEM=="drm", TAG="old-gpu"\n'
+        with open(self.rule, "w", encoding="utf-8") as f:
+            f.write(old_rule)
+        with open(self.pref, "w", encoding="utf-8") as f:
+            f.write(preference.format_preference("0000:01:00.0"))
+        results: dict[Any, dict[str, Any]] = {
+            (hud.UDEVADM, "verify", "*"): {"rc": 0},
+            RELOAD_ARGV: {"rc": 0},
+            TRIGGER_ARGV: {"rc": 0},
+            # No mutter tag -> the tag check fails -> the refresh reports
+            # FAILED, which triggers the rollback.
+            _info_argv("card1"): {"rc": 0, "out": "CURRENT_TAGS=:seat:\n"},
+        }
+        ok, message, backup, refresh_ok = self._run_set_primary(results)
+
+        self.assertFalse(ok)
+        self.assertTrue(refresh_ok)  # the rollback refresh itself succeeded
+        self.assertEqual(backup, "")
+        self.assertTrue(
+            message.startswith(
+                "The switch could not be completed; the previous state was restored."
+            )
+        )
+        with open(self.rule, encoding="utf-8") as f:
+            self.assertEqual(f.read(), old_rule)
+        self.assertEqual(preference.read_preference(self.pref), "0000:01:00.0")
+        # verify + (reload, trigger, tag check) then the card-less rollback
+        # (reload, trigger).
+        verbs = [argv[1] for argv in self.started if argv[0] == hud.UDEVADM]
+        self.assertEqual(
+            verbs, ["verify", "control", "trigger", "info", "control", "trigger"]
+        )
+
+    def test_set_primary_removes_rule_and_preference_when_first_set_fails(self) -> None:
+        # A first-time switch with no previous rule or preference, whose refresh
+        # fails, must undo both the written rule and the written preference.
+        results: dict[Any, dict[str, Any]] = {
+            (hud.UDEVADM, "verify", "*"): {"rc": 0},
+            RELOAD_ARGV: {"rc": 0},
+            TRIGGER_ARGV: {"rc": 0},
+            _info_argv("card1"): {"rc": 0, "out": "CURRENT_TAGS=:seat:\n"},
+        }
+        ok, message, _backup, _refresh_ok = self._run_set_primary(results)
+
+        self.assertFalse(ok)
+        self.assertTrue(
+            message.startswith(
+                "The switch could not be completed; the previous state was restored."
+            )
+        )
+        self.assertFalse(os.path.exists(self.rule))
+        self.assertIsNone(preference.read_preference(self.pref))
+
 
 class SetPrimaryNonUtf8(SetPrimaryTransactionBase):
     def test_set_primary_overwrites_non_utf8_existing_rule(self) -> None:
@@ -1571,6 +1653,7 @@ class SetAutoTransactionBase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.rules_dir = self._tmp.name
         self.rule = os.path.join(self.rules_dir, "61-mutter-primary-gpu.rules")
+        self.pref = os.path.join(self._tmp.name, "preference.toml")
         service._operation_in_progress = False
 
     def tearDown(self) -> None:
@@ -1586,6 +1669,7 @@ class SetAutoTransactionBase(unittest.TestCase):
         patches = [
             _fake_udev(results or _ok_results(None), []),
             mock.patch.object(rule_store, "MANAGED_RULE", self.rule),
+            mock.patch.object(rule_store, "PREFERENCE_PATH", self.pref),
             mock.patch.object(
                 auth, "authorize", _fake_authorize(AuthStatus.AUTHORIZED, "")
             ),
@@ -1711,13 +1795,118 @@ class SetAutoUnsupported(SetAutoTransactionBase):
         self.assertFalse(os.path.exists(self.rule))
 
 
+class UdevadmConfigure(unittest.TestCase):
+    """The udevadm executable comes from trusted system configuration, then
+    from PATH: a caller's environment cannot point the helper at another
+    binary."""
+
+    def setUp(self) -> None:
+        self.previous = hud.UDEVADM
+
+    def tearDown(self) -> None:
+        hud.UDEVADM = self.previous
+        hud._udevadm_available = None
+
+    def test_explicit_configured_path_wins_over_path_lookup(self) -> None:
+        with mock.patch.object(hud.shutil, "which", return_value="/usr/bin/udevadm"):
+            hud.configure("/nix/store/abc-systemd/bin/udevadm")
+        self.assertEqual(hud.UDEVADM, "/nix/store/abc-systemd/bin/udevadm")
+
+    def test_falls_back_to_first_udevadm_on_path(self) -> None:
+        with mock.patch.object(hud.shutil, "which", return_value="/usr/bin/udevadm"):
+            hud.configure(None)
+        self.assertEqual(hud.UDEVADM, "/usr/bin/udevadm")
+
+    def test_stays_unset_and_unavailable_when_udevadm_is_nowhere(self) -> None:
+        with mock.patch.object(hud.shutil, "which", return_value=None):
+            hud.configure(None)
+        self.assertEqual(hud.UDEVADM, "")
+        self.assertFalse(hud.check_udevadm())
+
+    def test_availability_is_rechecked_after_reconfigure(self) -> None:
+        hud.configure("/definitely/absent/udevadm")
+        self.assertFalse(hud.check_udevadm())
+        hud.configure(sys.executable)
+        self.assertTrue(hud.check_udevadm())
+
+
+class MainConfiguration(unittest.TestCase):
+    """main() binds the runtime paths from trusted configuration before it
+    touches udev or the bus, and refuses to start on a broken configuration."""
+
+    def test_broken_configuration_refuses_to_start(self) -> None:
+        with (
+            mock.patch.object(
+                service, "load_settings", side_effect=SettingsError("broken")
+            ),
+            mock.patch.object(hud, "configure") as configure,
+            mock.patch.object(hud, "check_udevadm"),
+            mock.patch.object(GLib, "MainLoop"),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            service.main()
+        self.assertEqual(ctx.exception.code, 1)
+        configure.assert_not_called()
+
+    def test_start_binds_udevadm_rule_path_and_locales_from_settings(self) -> None:
+        settings = mock.Mock(
+            udevadm="/x/udevadm",
+            rule_dir="/run/udev/rules.d",
+            state_dir="/var/lib/gpu-switcher",
+            locale_dir="/y/locale",
+        )
+        with (
+            mock.patch.object(service, "load_settings", return_value=settings),
+            mock.patch.object(hud, "configure") as configure,
+            mock.patch.object(hud, "check_udevadm", return_value=True),
+            mock.patch.object(rule_store, "MANAGED_RULE"),
+            mock.patch.object(service, "LOCALE_DIRS"),
+            mock.patch.object(service, "SUPPORTED_LOCALES"),
+            mock.patch.object(
+                service.i18n, "localedirs", return_value=["/y/locale"]
+            ) as localedirs,
+            mock.patch.object(service, "_shipped_locales", return_value=("en",)),
+            mock.patch.object(Gio, "bus_get_sync", return_value=mock.Mock()),
+            mock.patch.object(Gio, "bus_own_name"),
+            mock.patch.object(GLib, "MainLoop") as loop_cls,
+            mock.patch.object(service, "_IDLE_SOURCE", None),
+        ):
+            loop_cls.return_value.run.return_value = None
+            service.main()
+            self.assertEqual(
+                rule_store.MANAGED_RULE,
+                "/run/udev/rules.d/61-mutter-primary-gpu.rules",
+            )
+        configure.assert_called_once_with("/x/udevadm")
+        localedirs.assert_called_once_with("/y/locale")
+
+
 class IdleTimerInMain(unittest.TestCase):
     def test_main_arms_idle_timer_without_any_handled_call(self) -> None:
         # A D-Bus-answered call (gdbus introspect) must not keep the
         # helper alive: the idle timer is armed as soon as the name is
         # owned, so 60 s after the last real call the process exits.
         with (
+            mock.patch.object(
+                service,
+                "load_settings",
+                return_value=mock.Mock(
+                    udevadm="udevadm",
+                    rule_dir="udevadm",
+                    state_dir="state",
+                    locale_dir=None,
+                ),
+            ),
+            mock.patch.object(hud, "configure"),
             mock.patch.object(hud, "check_udevadm", return_value=True),
+            mock.patch.object(rule_store, "MANAGED_RULE", "udevadm"),
+            mock.patch.object(service, "managed_rule_path", return_value="udevadm"),
+            mock.patch.object(
+                service.i18n, "localedirs", return_value=service.LOCALE_DIRS
+            ),
+            mock.patch.object(
+                service, "_shipped_locales", return_value=service.SUPPORTED_LOCALES
+            ),
             mock.patch.object(Gio, "bus_get_sync", return_value=mock.Mock()),
             mock.patch.object(Gio, "bus_own_name"),
             mock.patch.object(GLib, "MainLoop") as loop_cls,

@@ -20,6 +20,7 @@ gi.require_version("GLib", "2.0")
 from gi.repository import Gdk, GLib, Gtk  # pyright: ignore[reportAttributeAccessIssue]
 
 from . import bus, decisions, detect, i18n
+from .core.config import Settings, try_load_settings
 from .core.connectors import DisplayState
 from .gpu_state import GpuState, derive_state
 from .selection import (
@@ -113,6 +114,7 @@ class GpuSwitcherApp(Gtk.Application):
         # Widgets are typed as their GTK classes (PyGObject has no stubs, so
         # they are Any) and stay None until the matching _build_* assigns them.
         self.window: Gtk.ApplicationWindow = None
+        self.settings: Settings | None = None
         self.detection: detect.Detection | None = None
         self.selected_card: str = SELECTION_AUTO  # card name or a SELECTION_* sentinel
         self.unavailable_radio: Gtk.CheckButton = None  # configured-but-undetected row
@@ -408,10 +410,7 @@ class GpuSwitcherApp(Gtk.Application):
         # The expander and GtkLabel center by default; align every line left.
         lead = Gtk.Label(label=i18n._("Run in a terminal after reboot or login:"))
         lead.set_wrap(True)
-        command = Gtk.Label(
-            label="journalctl -b0 /usr/bin/gnome-shell "
-            "| grep -E 'selected (as )?primary'"
-        )
+        command = Gtk.Label(label="journalctl -b0 | grep -E 'selected (as )?primary'")
         command.set_wrap(True)
         command.add_css_class("monospace")
         command.add_css_class("dim-label")
@@ -686,7 +685,7 @@ class GpuSwitcherApp(Gtk.Application):
 
         def worker():
             try:
-                result = detect.detect()
+                result = detect.detect(self.settings)
             except Exception as error:
                 # Never leave "Detecting…" forever: report the failure.
                 # (Captured before the except-block exit clears the binding.)
@@ -766,7 +765,10 @@ class GpuSwitcherApp(Gtk.Application):
 
 
 def run(argv: list[str]) -> int:
+    settings = try_load_settings()
+    i18n.configure(settings.locale_dir)
     app = GpuSwitcherApp()
+    app.settings = settings
     return app.run(argv)
 
 

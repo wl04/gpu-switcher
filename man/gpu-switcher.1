@@ -4,7 +4,9 @@ gpu-switcher \- switch the primary display adapter (GNOME/Mutter)
 .SH SYNOPSIS
 .nf
 .B gpu-switcher
-.B gpu-switcher list | status | version
+.BI "gpu-switcher list | status | version"
+.BI "gpu-switcher restore | reset"
+.RB " (restore and reset run as root)"
 .fi
 .SH DESCRIPTION
 .B gpu-switcher
@@ -70,10 +72,32 @@ or
 .TP
 .B version
 Prints the version of the installed package.
+.TP
+.B restore
+Runs as root. Recreates the managed rule from the saved preference
+(see FILES) and reloads udev. This is what a boot-time service runs so a choice
+survives a volatile rule directory. When no preference exists yet, the choice is
+adopted from an existing managed rule instead. A managed rule that is not in
+gpu-switcher's own format is refused, never overwritten.
+.TP
+.B reset
+Runs as root. Removes the managed rule and the saved preference, then reloads
+and re-triggers udev, returning the machine to automatic selection.
 .PP
 A command exits 0 when it answered, 2 when the command line was wrong (usage on
-stderr) and 1 when nothing could be read.
+stderr) and 1 when nothing could be read or the command was not run as root.
 .SH FILES
+.TP
+.B /var/lib/gpu-switcher/preference.toml
+The persistent GPU preference: the selected GPU's PCI address, stored as TOML.
+The managed rule is generated from it, so the choice survives a volatile rule
+directory and a reboot; the boot-time
+.B restore
+recreates the rule from it. Only the root helper and the
+.B restore
+and
+.B reset
+commands write it.
 .TP
 .B /etc/udev/rules.d/61-mutter-primary-gpu.rules
 The managed udev rule. Before a write replaces it, the contents it replaces are
@@ -93,7 +117,9 @@ with the D-Bus name
 .BR com.github.wl04.gpu_switcher.Helper .
 dbus-daemon starts it on demand and it exits once it has been idle. Its sandbox
 permits writes only to
-.BR /etc/udev/rules.d ,
+.BR /etc/udev/rules.d
+and
+.BR /var/lib/gpu-switcher ,
 so the app itself never holds privileged access. The helper's log is read with
 .HP
 .B "journalctl \-u gpu-switcher-helper.service"

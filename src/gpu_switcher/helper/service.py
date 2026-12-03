@@ -35,10 +35,14 @@ gi.require_version("GLib", "2.0")
 from gi.repository import Gio, GLib
 
 from gpu_switcher import i18n
+from gpu_switcher.core import preference
+from gpu_switcher.core.config import SettingsError, load_settings
 from gpu_switcher.core.gpu import resolve_gpu, rule_text
+from gpu_switcher.core.preference import preference_path
 from gpu_switcher.core.udev import (
     DBUS_ERROR_BUSY,
     DBUS_ERROR_INTERNAL,
+    managed_rule_path,
     scan_rules,
 )
 from gpu_switcher.helper import auth, rule_store
@@ -228,7 +232,9 @@ def _set_primary_plan(pci, tr):
     is no way to tell whether it sets the tag. Returns (card, vendor, device)
     when the target is valid.
     """
-    scan = scan_rules()
+    # Exclude the rule this helper owns by its configured path, not the
+    # compiled-in default: a custom rule_dir must not read as a conflict.
+    scan = scan_rules(managed_rule=rule_store.MANAGED_RULE)
     if scan.conflicts:
         print(f"SetPrimary: conflicts found: {scan.conflicts}", file=sys.stderr)
         raise HelperFailure(
@@ -312,14 +318,75 @@ def handle_set_primary(
             finish(False, failure.args[0], "", False)
             return
         content = rule_text(pci, vendor, device)
+        # The preference is the source of truth and is read back before the
+        # write so a failed refresh can be rolled back to it. A broken
+        # preference is read as "none": the rule still reflects the last
+        # working state, and the write below replaces the preference anyway.
+        try:
+            prev_pref = preference.read_preference(rule_store.PREFERENCE_PATH)
+        except preference.PreferenceError as error:
+            print(f"SetPrimary: unreadable preference: {error}", file=sys.stderr)
+            prev_pref = None
         # Read as bytes: the existing rule may hold invalid UTF-8 (a broken
-        # hand edit); comparing bytes keeps the overwrite path working.
+        # hand edit); comparing bytes keeps the overwrite path working. Absent
+        # is None (restore removes it); unreadable is b"" (restore rewrites it).
         try:
             with open(rule_store.MANAGED_RULE, "rb") as f:
-                existing = f.read()
+                prev_rule = f.read()
+        except FileNotFoundError:
+            prev_rule = None
         except OSError:
-            existing = b""
-        if existing == content.encode():
+            prev_rule = b""
+
+        def restore_preference(stored):
+            """Put the preference back to `stored` (None removes it). Raises
+            on failure; the caller turns that into the internal error."""
+            if stored is None:
+                preference.remove_preference(rule_store.PREFERENCE_PATH)
+            else:
+                preference.write_preference(rule_store.PREFERENCE_PATH, stored)
+
+        def on_rule_written(ok, message, backup, state):
+            if ok and state is hud.RefreshState.VERIFIED:
+                finish(True, message, backup, True)
+                return
+            if ok and state is hud.RefreshState.UNSUPPORTED:
+                finish(True, message, backup, False)
+                return
+            if ok:  # state is FAILED: undo the write, then re-sync udev
+                print(
+                    "SetPrimary: refresh failed; restoring previous state",
+                    file=sys.stderr,
+                )
+                rule_store.restore_rule_content(prev_rule)
+                restore_preference(prev_pref)
+
+                def on_rollback_refresh(rstate):
+                    message = rule_store.refresh_message(
+                        tr,
+                        rstate,
+                        leading=tr(
+                            "The switch could not be completed; "
+                            "the previous state was restored."
+                        ),
+                        verified_sentence=tr("Udev rules reloaded."),
+                    )
+                    finish(False, message, "", rstate is hud.RefreshState.VERIFIED)
+
+                hud.refresh_udev_async(None, on_rollback_refresh, cancellable)
+                return
+            # ok is False: the rule was never changed; undo the preference.
+            restore_preference(prev_pref)
+            finish(False, message, "", False)
+
+        # Persist the choice before the rule so a crash in between still keeps
+        # it: the boot-time restore turns a preference without a rule back into
+        # a rule. A failure here is unexpected (disk/permission) and becomes the
+        # internal error via _guarded.
+        if prev_pref != pci:
+            preference.write_preference(rule_store.PREFERENCE_PATH, pci)
+            print(f"SetPrimary: preference saved for {pci}", file=sys.stderr)
+        if prev_rule == content.encode():
             print(
                 f"SetPrimary: rule already set for {pci}; nothing to do",
                 file=sys.stderr,
@@ -340,7 +407,9 @@ def handle_set_primary(
 
             hud.refresh_udev_async(card, on_refresh_idempotent, cancellable)
             return
-        rule_store.write_rule_atomically(pci, content, card, tr, finish, cancellable)
+        rule_store.write_rule_atomically(
+            pci, content, card, tr, on_rule_written, cancellable
+        )
 
     sender_bus = invocation.get_message().get_sender()
     auth.authorize(
@@ -382,6 +451,14 @@ def _set_auto_apply(tr):
         # failed, so the refresh runs even when the rule is already absent.
         leading = tr("No managed rule (auto selection already in effect).")
         verified_sentence = tr("Udev rules reloaded.")
+    # The rule is gone, so the runtime is already auto; dropping the
+    # preference is bookkeeping. Best effort: the choice is gone either way,
+    # so a failure to remove it must not fail the operation.
+    try:
+        if preference.remove_preference(rule_store.PREFERENCE_PATH):
+            print("SetAuto: preference removed", file=sys.stderr)
+    except OSError as error:
+        print(f"SetAuto: could not remove the preference: {error}", file=sys.stderr)
     return backup, leading, verified_sentence
 
 
@@ -546,7 +623,17 @@ def on_name_lost(connection: Gio.DBusConnection | None, name: str) -> None:
 def main() -> None:
     """Serve the helper: register the D-Bus object, own the name, and run the
     main loop until the idle timer ends it."""
-    global _LOOP
+    global _LOOP, LOCALE_DIRS, SUPPORTED_LOCALES
+    try:
+        settings = load_settings()
+    except SettingsError as exc:
+        print(f"error: {exc}; refusing to start", file=sys.stderr)
+        sys.exit(1)
+    hud.configure(settings.udevadm)
+    rule_store.MANAGED_RULE = managed_rule_path(settings.rule_dir)
+    rule_store.PREFERENCE_PATH = preference_path(settings.state_dir)
+    LOCALE_DIRS = i18n.localedirs(settings.locale_dir)
+    SUPPORTED_LOCALES = _shipped_locales(LOCALE_DIRS)
     print(f"helper starting (uid={os.getuid()}, argv={sys.argv})", file=sys.stderr)
     hud.check_udevadm()
     _LOOP = GLib.MainLoop.new(None, False)

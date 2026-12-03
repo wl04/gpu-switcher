@@ -8,10 +8,15 @@ Pure stdlib, no `gi`: the helper can import it without the GUI stack.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
+
+from .config import DEFAULT_RULE_DIR
 
 # ---------------------------------------------------------------------------
 # D-Bus error names: first-class, stable contract shared by the helper
@@ -24,7 +29,8 @@ DBUS_ERROR_BUSY = f"{DBUS_ERROR_NAMESPACE}.Busy"
 
 # The one rule file gpu-switcher owns. Hand-written rules for the same tag are
 # possible, so they are reported as conflicts instead of being edited.
-MANAGED_RULE = "/etc/udev/rules.d/61-mutter-primary-gpu.rules"
+MANAGED_RULE_BASENAME = "61-mutter-primary-gpu.rules"
+MANAGED_RULE = os.path.join(DEFAULT_RULE_DIR, MANAGED_RULE_BASENAME)
 
 # D-Bus timeout budget, shared by the helper and the app: the client's call
 # timeout must exceed the helper's worst case (interactive polkit dialog plus
@@ -35,9 +41,11 @@ POLKIT_TIMEOUT_MS = 170_000
 # Upper bound for one udevadm step (verify / reload-rules / trigger / tag check).
 UDEVADM_STEP_TIMEOUT_S = 30
 # udevadm steps on the SetPrimary path: verify the new rule, then the refresh
-# chain (reload-rules, DRM trigger, tag check). tests/test_helper.py compares
-# this count with the commands the helper really runs.
-SET_PRIMARY_STEP_COUNT = 4
+# chain (reload-rules, DRM trigger, tag check); if that refresh reports FAILED
+# the rule is rolled back and udev is re-synced with a card-less refresh
+# (reload-rules, trigger). tests/test_helper.py compares this count with the
+# commands the helper really runs on the worst-case path.
+SET_PRIMARY_STEP_COUNT = 6
 
 # The client's budget must exceed the helper's worst case plus slack.
 HELPER_TIMEOUT_MS = (
@@ -61,12 +69,69 @@ DISPLAY_PCI_CLASSES = ("0x030000", "0x030200")
 # udev rule directories in load order; a rule name in an earlier directory
 # shadows the same name in a later one, as in udev itself.
 RULE_DIRS = (
-    "/etc/udev/rules.d",
+    DEFAULT_RULE_DIR,
     "/run/udev/rules.d",
     "/usr/local/lib/udev/rules.d",
     "/usr/lib/udev/rules.d",
     "/lib/udev/rules.d",
 )
+
+
+def managed_rule_path(rule_dir: str = DEFAULT_RULE_DIR) -> str:
+    """The managed rule file inside a configured rule directory."""
+    return os.path.join(rule_dir, MANAGED_RULE_BASENAME)
+
+
+# Keep only the newest backups of the managed rule.
+BACKUP_KEEP = 5
+
+
+def fsync_dir(path: str) -> None:
+    """fsync a directory (makes a rename in it durable); best effort."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def backup_rule_file(path: str) -> str:
+    """Copy `path` to <path>.bak.<UTC-ts>.<random-suffix>; '' on failure.
+
+    The backup is root-owned 0644 like the rule it preserves. The name sorts
+    lexicographically by creation time, which the retention relies on.
+    """
+    suffix = os.urandom(3).hex()
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    dest = f"{path}.bak.{stamp}.{suffix}"
+    try:
+        shutil.copy2(path, dest)
+        os.chown(dest, 0, 0)
+        os.chmod(dest, 0o644)
+        return dest
+    except OSError:
+        return ""
+
+
+def retain_backups_for(path: str, keep: int = BACKUP_KEEP) -> None:
+    """Keep only the newest `keep` <path>.bak.* backups; unlink the rest.
+
+    Best effort: a failure to remove an old backup must never fail the
+    operation that created it.
+    """
+    base = os.path.basename(path) + ".bak."
+    directory = os.path.dirname(path) or "."
+    try:
+        entries = sorted(os.listdir(directory))
+    except OSError:
+        return
+    backups = [e for e in entries if e.startswith(base)]
+    for stale in backups[: max(len(backups) - keep, 0)]:
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(directory, stale))
 
 
 @dataclass(frozen=True)

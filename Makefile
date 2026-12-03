@@ -24,9 +24,18 @@ PYTHON ?= $(shell test -x .venv/bin/python && echo .venv/bin/python || echo pyth
 # dist-packages and cannot run in an isolated tool venv.
 COVERAGE_IMPORT_CHECK := $(PYTHON) -c 'import coverage'
 
+# Install locations. Defaults keep the Debian layout; packaging can override
+# any of them without changing the install recipe or the file manifest.
+PREFIX ?= /usr
+BINDIR ?= $(PREFIX)/bin
+LIBDIR ?= $(PREFIX)/lib
+DATADIR ?= $(PREFIX)/share
+PYDIR ?= $(LIBDIR)/python3/dist-packages
+UNITDIR ?= $(LIBDIR)/systemd/system
+
 # Run the unit tests (stdlib unittest; tests live in tests/).
 test:
-	PYTHONPATH=src $(PYTHON) -m unittest discover -s tests -v
+	PYTHONPATH="src$${PYTHONPATH:+:$$PYTHONPATH}" $(PYTHON) -m unittest discover -s tests -v
 
 # Lint and check formatting (ruff; config in pyproject.toml).
 lint:
@@ -52,7 +61,7 @@ coverage:
 	  echo "       dev tools into that interpreter (see CONTRIBUTING)" >&2; \
 	  exit 1; \
 	}
-	PYTHONPATH=src $(PYTHON) -m coverage run -m unittest discover -s tests
+	PYTHONPATH="src$${PYTHONPATH:+:$$PYTHONPATH}" $(PYTHON) -m coverage run -m unittest discover -s tests
 	$(PYTHON) -m coverage report
 
 # Compile the gettext catalogs in the source tree (used by dev runs).
@@ -78,43 +87,47 @@ clean:
 package:
 	./tools/build-deb.sh
 
-# Stage the installed files into $(DESTDIR). DESTDIR is required: pass the
-# packaging root, e.g. `make install DESTDIR=debian/gpu-switcher` (dh path)
-# or `make install DESTDIR=$$(mktemp -d)` (tools/build-deb.sh). This is the
-# single source of truth for the package file list; both build paths call
-# it, so they stay in sync.
+# Stage the installed files into $(DESTDIR) under $(PREFIX). DESTDIR is
+# required: pass the packaging root, e.g. `make install DESTDIR=debian/gpu-switcher`
+# (dh path) or `make install DESTDIR=$$(mktemp -d)` (tools/build-deb.sh). This
+# is the single source of truth for the package file list; both build paths
+# call it, so they stay in sync.
 install:
 	@test -n "$(DESTDIR)" || { echo "error: install requires DESTDIR=…"; exit 1; }
 	@test -n "$(LANGUAGES)" || { echo "error: no po/gpu-switcher-<lang>.po found" >&2; exit 1; }
 	for lang in $(LANGUAGES); do \
 	  msgfmt -o data/locale/$$lang/LC_MESSAGES/gpu-switcher.mo po/gpu-switcher-$$lang.po; \
 	  install -D -m 0644 data/locale/$$lang/LC_MESSAGES/gpu-switcher.mo \
-	    $(DESTDIR)/usr/share/gpu-switcher/locale/$$lang/LC_MESSAGES/gpu-switcher.mo; \
+	    $(DESTDIR)$(DATADIR)/gpu-switcher/locale/$$lang/LC_MESSAGES/gpu-switcher.mo; \
 	done
-	install -D -m 0755 src/wrapper/gpu-switcher $(DESTDIR)/usr/bin/gpu-switcher
+	install -D -m 0755 src/wrapper/gpu-switcher $(DESTDIR)$(BINDIR)/gpu-switcher
 	# The whole package (core/ and helper/ subpackages) goes to the standard
 	# dist-packages location; /usr/bin/python3 finds it without a sys.path hack.
 	for f in $$(find src/gpu_switcher -name '*.py' | sort); do \
-	  install -D -m 0644 $$f $(DESTDIR)/usr/lib/python3/dist-packages/$${f#src/}; \
+	  install -D -m 0644 $$f $(DESTDIR)$(PYDIR)/$${f#src/}; \
 	done
-	install -D -m 0644 data/gpu-switcher.desktop $(DESTDIR)/usr/share/applications/com.github.wl04.gpu-switcher.desktop
-	install -D -m 0644 data/icons/gpu-switcher.svg $(DESTDIR)/usr/share/icons/hicolor/scalable/apps/com.github.wl04.gpu-switcher.svg
-	install -D -m 0644 data/icons/symbolic/gpu-switcher-symbolic.svg $(DESTDIR)/usr/share/icons/hicolor/symbolic/apps/com.github.wl04.gpu-switcher-symbolic.svg
-	install -D -m 0644 data/locale/en/LC_MESSAGES/gpu-switcher.mo $(DESTDIR)/usr/share/gpu-switcher/locale/en/LC_MESSAGES/gpu-switcher.mo
-	install -D -m 0644 data/locale/ru/LC_MESSAGES/gpu-switcher.mo $(DESTDIR)/usr/share/gpu-switcher/locale/ru/LC_MESSAGES/gpu-switcher.mo
-	install -D -m 0644 data/polkit/gpu-switcher.policy $(DESTDIR)/usr/share/polkit-1/actions/gpu-switcher.policy
+	install -D -m 0644 data/gpu-switcher.desktop $(DESTDIR)$(DATADIR)/applications/com.github.wl04.gpu-switcher.desktop
+	install -D -m 0644 data/icons/gpu-switcher.svg $(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/com.github.wl04.gpu-switcher.svg
+	install -D -m 0644 data/icons/symbolic/gpu-switcher-symbolic.svg $(DESTDIR)$(DATADIR)/icons/hicolor/symbolic/apps/com.github.wl04.gpu-switcher-symbolic.svg
+	install -D -m 0644 data/locale/en/LC_MESSAGES/gpu-switcher.mo $(DESTDIR)$(DATADIR)/gpu-switcher/locale/en/LC_MESSAGES/gpu-switcher.mo
+	install -D -m 0644 data/locale/ru/LC_MESSAGES/gpu-switcher.mo $(DESTDIR)$(DATADIR)/gpu-switcher/locale/ru/LC_MESSAGES/gpu-switcher.mo
+	install -D -m 0644 data/polkit/gpu-switcher.policy $(DESTDIR)$(DATADIR)/polkit-1/actions/gpu-switcher.policy
 	# D-Bus activation: service file (name <service>.service) plus the
 	# system-bus policy that lets root own the helper's name.
-	install -D -m 0644 data/dbus/com.github.wl04.gpu_switcher.Helper.service $(DESTDIR)/usr/share/dbus-1/system-services/com.github.wl04.gpu_switcher.Helper.service
-	install -D -m 0644 data/dbus/system.d/com.github.wl04.gpu_switcher.Helper.conf $(DESTDIR)/usr/share/dbus-1/system.d/com.github.wl04.gpu_switcher.Helper.conf
+	install -D -m 0644 data/dbus/com.github.wl04.gpu_switcher.Helper.service $(DESTDIR)$(DATADIR)/dbus-1/system-services/com.github.wl04.gpu_switcher.Helper.service
+	install -D -m 0644 data/dbus/system.d/com.github.wl04.gpu_switcher.Helper.conf $(DESTDIR)$(DATADIR)/dbus-1/system.d/com.github.wl04.gpu_switcher.Helper.conf
 	# systemd unit for the helper (D-Bus activation via SystemdService=).
-	install -D -m 0644 debian/gpu-switcher-helper.service $(DESTDIR)/usr/lib/systemd/system/gpu-switcher-helper.service
+	@if [ -n "$(UNITDIR)" ]; then \
+	  install -D -m 0644 debian/gpu-switcher-helper.service $(DESTDIR)$(UNITDIR)/gpu-switcher-helper.service; \
+	else \
+	  echo "note: UNITDIR is empty; skipping the systemd unit install"; \
+	fi
 	# Debian docs: copyright stays plain text (dh_installdocs/dh_compress and
 	# the plain build handle the changelog and man page).
-	install -D -m 0644 debian/copyright $(DESTDIR)/usr/share/doc/gpu-switcher/copyright
+	install -D -m 0644 debian/copyright $(DESTDIR)$(DATADIR)/doc/gpu-switcher/copyright
 	# Guard: every .py file under src/gpu_switcher must have been installed.
 	for f in $$(find src/gpu_switcher -name '*.py'); do \
-	  [ -f "$(DESTDIR)/usr/lib/python3/dist-packages/$${f#src/}" ] || { \
+	  [ -f "$(DESTDIR)$(PYDIR)/$${f#src/}" ] || { \
 	    echo "error: $$f is missing from the install" >&2; exit 1; \
 	  }; \
 	done

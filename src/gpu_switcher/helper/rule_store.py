@@ -2,30 +2,43 @@
 
 All changes to the managed rule go through here: the atomic write (temp file,
 udevadm verify, backup, rename, directory fsync, udev refresh), backup
-retention, removal and the symlink refusal. A failure is either a
-HelperFailure (before anything changed) or a callback with ok=False
-(mid-transaction).
+retention, removal, restoring a previous on-disk state, and the symlink
+refusal. The persistent GPU preference is separate from the rule: the rule is
+generated from it, so this module can also put the rule back to its previous
+state when a write's udev refresh fails. A failure is either a HelperFailure
+(before anything changed) or a callback with ok=False (mid-transaction).
 """
 
 import contextlib
 import os
-import shutil
 import sys
 import tempfile
-import time
 from collections.abc import Callable
 
 from gpu_switcher import i18n
-from gpu_switcher.core.udev import MANAGED_RULE
+from gpu_switcher.core.config import DEFAULT_STATE_DIR
+from gpu_switcher.core.preference import preference_path
+from gpu_switcher.core.udev import (
+    BACKUP_KEEP,
+    MANAGED_RULE,
+    backup_rule_file,
+    fsync_dir,
+    retain_backups_for,
+)
 from gpu_switcher.helper import udev as hud
 from gpu_switcher.helper.errors import HelperFailure
 
-# Keep only the newest backups of the managed rule.
-BACKUP_KEEP = 5
+# The managed rule this helper process writes. Imported from core.udev and
+# rebound by main() to the configured rule directory; kept as a module global
+# so tests can redirect it to a temporary directory.
+# Where the persistent GPU preference lives; main() rebinds it to the
+# configured state directory, for the same reason.
+PREFERENCE_PATH = preference_path(DEFAULT_STATE_DIR)
 
-# on_done(ok, message, backup_path, refresh_ok): the fields a SetPrimary reply
-# carries, as far as this transaction reached.
-type RuleWriteDone = Callable[[bool, str, str, bool], None]
+# on_done(ok, message, backup_path, state): the fields a SetPrimary reply
+# carries, as far as this transaction reached. `state` is the hud.RefreshState
+# of the udev refresh on success and None on failure.
+type RuleWriteDone = Callable[[bool, str, str, hud.RefreshState | None], None]
 
 
 def _discard(path: str) -> None:
@@ -44,48 +57,16 @@ def check_not_symlink(refusal_message: str) -> None:
 
 
 def backup_rule() -> str:
-    """Copy the existing managed rule to <RULE>.bak.<UTC-ts>.<suffix>;
-    '' on failure."""
-    suffix = os.urandom(3).hex()
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    dest = f"{MANAGED_RULE}.bak.{stamp}.{suffix}"
-    try:
-        shutil.copy2(MANAGED_RULE, dest)
-        os.chown(dest, 0, 0)
-        os.chmod(dest, 0o644)
-        return dest
-    except OSError:
-        return ""
+    """Copy the existing managed rule to a root-owned .bak next to it
+    (0644); '' when there is no rule or it cannot be copied."""
+    return backup_rule_file(MANAGED_RULE)
 
 
 def retain_backups(keep: int = BACKUP_KEEP) -> None:
-    """Keep only the newest `keep` <RULE>.bak.* backups; unlink the rest.
-
-    Backups are named with a UTC timestamp plus a random suffix, so
-    lexicographic order is chronological. Best effort: a failure to remove
-    an old backup must never fail the switch.
-    """
-    base = os.path.basename(MANAGED_RULE) + ".bak."
-    directory = os.path.dirname(MANAGED_RULE) or "."
-    try:
-        entries = sorted(os.listdir(directory))
-    except OSError:
-        return
-    backups = [e for e in entries if e.startswith(base)]
-    for stale in backups[: max(len(backups) - keep, 0)]:
-        _discard(os.path.join(directory, stale))
-
-
-def fsync_dir(path: str) -> None:
-    """fsync a directory (makes a rename in it durable); best effort."""
-    try:
-        fd = os.open(path, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
+    """Keep only the newest `keep` .bak backups of the managed rule; unlink
+    the rest. Best effort: a failure to remove an old backup must never fail
+    the switch."""
+    retain_backups_for(MANAGED_RULE, keep)
 
 
 def unlink_managed_rule() -> None:
@@ -93,6 +74,48 @@ def unlink_managed_rule() -> None:
     durable; raises OSError when the removal fails."""
     os.unlink(MANAGED_RULE)
     fsync_dir(os.path.dirname(MANAGED_RULE))
+
+
+def remove_rule() -> bool:
+    """Remove the managed rule idempotently and fsync its directory. True
+    when the rule existed and was removed, False when it was already absent;
+    raises OSError when a present rule cannot be removed."""
+    try:
+        os.unlink(MANAGED_RULE)
+    except FileNotFoundError:
+        return False
+    fsync_dir(os.path.dirname(MANAGED_RULE))
+    return True
+
+
+def restore_rule_content(prev: bytes | None) -> None:
+    """Put the managed rule back to a previous on-disk state: the `prev`
+    bytes, or absence when `prev` is None.
+
+    No udevadm verify: the content is a state that was already accepted, so it
+    is written the same way a fresh rule is (fsynced temp file, root-owned
+    0644, rename, directory fsync). Raises OSError when the state cannot be
+    put back; the caller turns that into an internal error."""
+    directory = os.path.dirname(MANAGED_RULE)
+    if prev is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(MANAGED_RULE)
+        fsync_dir(directory)
+        return
+    tmp_path = ""
+    try:
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix=".gpu-switcher-", dir=directory)
+        with os.fdopen(tmp_fd, "wb") as f:
+            f.write(prev)
+            f.flush()
+            os.fsync(f.fileno())  # durable before the rename
+        os.chown(tmp_path, 0, 0)
+        os.chmod(tmp_path, 0o644)
+        os.rename(tmp_path, MANAGED_RULE)
+    except OSError:
+        _discard(tmp_path)
+        raise
+    fsync_dir(directory)
 
 
 def refresh_message(
@@ -138,7 +161,9 @@ def write_rule_atomically(
     Steps: temp file in the same directory (fsynced), udevadm verify, back up
     the existing rule and keep the newest BACKUP_KEEP, rename into place,
     fsync the directory, refresh udev. on_done(ok, message, backup_path,
-    refresh_ok).
+    state): `state` is the hud.RefreshState of the refresh on success and
+    None on failure. The caller restores the previous state when the refresh
+    reports FAILED.
 
     Only a rejection stops the transaction. When udevadm cannot verify at all
     (missing, or without the `verify` verb) the rule is still written and the
@@ -155,7 +180,7 @@ def write_rule_atomically(
                 False,
                 tr("Failed to write the managed rule; nothing changed."),
                 "",
-                False,
+                None,
             )
             return
         fsync_dir(os.path.dirname(MANAGED_RULE))
@@ -165,7 +190,6 @@ def write_rule_atomically(
         )
 
         def on_refresh(state):
-            refresh_ok = state == hud.RefreshState.VERIFIED
             # A udevadm that cannot run `verify` still wrote the rule: say so
             # instead of letting "Udev rules reloaded." imply it was checked.
             if verified:
@@ -178,7 +202,7 @@ def write_rule_atomically(
                 leading=leading,
                 verified_sentence=tr("Udev rules reloaded."),
             )
-            on_done(True, message, backup, refresh_ok)
+            on_done(True, message, backup, state)
 
         hud.refresh_udev_async(card, on_refresh, cancellable)
 
@@ -190,7 +214,7 @@ def write_rule_atomically(
                 False,
                 tr("udevadm verify rejected the rule; nothing changed."),
                 "",
-                False,
+                None,
             )
             return
         if os.path.exists(MANAGED_RULE):
@@ -202,7 +226,7 @@ def write_rule_atomically(
                     False,
                     tr("Backup of the existing rule failed; nothing changed."),
                     "",
-                    False,
+                    None,
                 )
                 return
             retain_backups()
@@ -225,7 +249,7 @@ def write_rule_atomically(
         _discard(tmp_path)
         print("SetPrimary: failed to write the temporary rule", file=sys.stderr)
         on_done(
-            False, tr("Failed to write the managed rule; nothing changed."), "", False
+            False, tr("Failed to write the managed rule; nothing changed."), "", None
         )
         return
     hud.verify_rule_async(

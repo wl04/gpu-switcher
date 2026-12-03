@@ -6,6 +6,8 @@ terminal, and it needs no display:
     list     which display GPUs this machine has, and what marks each of them
     status   what the rule on disk pins, which tag udev applies, what runs now,
              and what that adds up to
+    restore  (root) recreate the udev rule from the saved preference
+    reset    (root) remove the udev rule and the saved preference
     version  the version of this package
 
 It reads the same detection snapshot and shares the same decisions as the window,
@@ -17,16 +19,32 @@ Exit codes: 0 when the answer was given, 2 when the command line itself was wron
 
 from __future__ import annotations
 
+import contextlib
+import os
+import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import IO
 
 from . import __version__, decisions, detect, gpu_state, i18n
-from .core.udev import MANAGED_RULE
+from .core import preference
+from .core.config import Settings, SettingsError, load_settings, try_load_settings
+from .core.gpu import parse_managed_rule, read_pci_ids, rule_text
+from .core.preference import preference_path
+from .core.udev import (
+    BACKUP_KEEP,
+    MANAGED_RULE,
+    UDEVADM_STEP_TIMEOUT_S,
+    backup_rule_file,
+    fsync_dir,
+    managed_rule_path,
+    retain_backups_for,
+)
 from .state import Outcome
 
-COMMANDS = ("list", "status", "version")
+COMMANDS = ("list", "status", "version", "restore", "reset")
 HELP_COMMAND = "help"
 USAGE = "usage: gpu-switcher [COMMAND]"
 EXIT_OK = 0
@@ -56,6 +74,8 @@ def help_text() -> str:
             "  list     the display GPUs this machine has, and what marks each",
             "  status   the rule on disk, the tag udev applies, the running",
             "           adapter and what that adds up to",
+            "  restore  (root) recreate the udev rule from the saved preference",
+            "  reset    (root) remove the udev rule and the saved preference",
             "  version  the version of this package",
             "",
             "With no COMMAND, opens the window.",
@@ -118,7 +138,7 @@ def _rule_line(detection: detect.Detection) -> str:
                 "Could not read the udev rule %s. It might set the preferred GPU; "
                 "make it readable or remove it."
             )
-            % MANAGED_RULE
+            % detection.managed_rule
         )
     if detection.rule_state is detect.RuleState.UNRECOGNIZED:
         return _(
@@ -127,6 +147,25 @@ def _rule_line(detection: detect.Detection) -> str:
             "to replace or remove it."
         )
     return _("Managed rule sets PCI %s") % str(detection.preferred_pci)
+
+
+def _preference_line(detection: detect.Detection) -> str | None:
+    """The saved preference, shown only when it is out of sync with the rule.
+
+    Hidden when the rule already pins the same PCI (nothing to do) or when
+    there is no saved choice to report.
+    """
+    _ = i18n._
+    if detection.preference_pci is None:
+        return None
+    if detection.rule_state is detect.RuleState.VALID and (
+        detection.preferred_pci == detection.preference_pci
+    ):
+        return None
+    return (
+        _("Saved preference: %s (apply it to update the udev rule).")
+        % detection.preference_pci
+    )
 
 
 def _tag_line(detection: detect.Detection) -> str | None:
@@ -181,6 +220,9 @@ def status_lines(detection: detect.Detection) -> list[str]:
             % ", ".join(detection.conflicts)
         )
     lines.append(_rule_line(detection))
+    preference_line = _preference_line(detection)
+    if preference_line is not None:
+        lines.append(preference_line)
     if not detection.gnome_wayland:
         # The rule is on disk whatever the desktop is, but which adapter runs and
         # what the rule adds up to are GNOME questions.
@@ -200,6 +242,187 @@ def status_lines(detection: detect.Detection) -> list[str]:
     if meaning and state is not gpu_state.GpuState.UNKNOWN:
         lines.append(meaning)
     return lines
+
+
+def _run_udev(udevadm: str, *args: str) -> tuple[bool, str]:
+    """Run one udevadm step synchronously.
+
+    (True, "") on success; (False, reason) on a missing binary, a non-zero exit,
+    or a step that ran past its bound.
+    """
+    try:
+        proc = subprocess.run(
+            [udevadm, *args],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=UDEVADM_STEP_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, str(error)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        return False, detail or f"exit code {proc.returncode}"
+    return True, ""
+
+
+def _write_rule_file(path: str, content: str) -> None:
+    """Atomically write `content` to `path`: fsynced temp file in the same
+    directory, root-owned 0644, rename, directory fsync. Raises OSError."""
+    directory = os.path.dirname(path) or "."
+    tmp_path = ""
+    try:
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix=".gpu-switcher-", dir=directory)
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())  # durable before the rename
+        os.chown(tmp_path, 0, 0)
+        os.chmod(tmp_path, 0o644)
+        os.rename(tmp_path, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+    fsync_dir(directory)
+
+
+def _migrate_from_rule(
+    configured_rule: str, pref_path: str, err: IO[str]
+) -> str | None:
+    """Adopt the PCI pinned by an existing managed rule as the preference.
+
+    Older installs stored the choice only in the rule file. The configured rule
+    path is tried first, then the compiled-in legacy path. Symlinks and
+    unrecognized files are skipped, and the source rule and its backups are never
+    removed. Returns the adopted PCI, or None when nothing could be adopted.
+    """
+    seen: set[str] = set()
+    for path in (configured_rule, MANAGED_RULE):
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            if os.path.islink(path):
+                continue
+            with open(path, encoding="utf-8", errors="replace") as f:
+                pci = parse_managed_rule(f.read())
+        except OSError:
+            continue
+        if pci is None:
+            continue
+        preference.write_preference(pref_path, pci)
+        return pci
+    err.write("restore: no managed rule in gpu-switcher's format to migrate from.\n")
+    return None
+
+
+def cmd_restore(settings: Settings, out: IO[str], err: IO[str]) -> int:
+    """Recreate the managed rule from the saved preference and reload udev.
+
+    The preference is the source of truth. When it is absent, the choice is
+    adopted from an existing managed rule first (migration). The rule is
+    rewritten only when it is recognized as gpu-switcher's; a hand-edited or
+    foreign rule is refused, never overwritten.
+    """
+    udevadm = settings.udevadm or "udevadm"
+    managed_rule = managed_rule_path(settings.rule_dir)
+    pref_path = preference_path(settings.state_dir)
+    try:
+        pci = preference.read_preference(pref_path)
+    except preference.PreferenceError as error:
+        err.write(f"restore: {error}\n")
+        return EXIT_NOTHING_READ
+    if pci is None:
+        pci = _migrate_from_rule(managed_rule, pref_path, err)
+        if pci is None:
+            out.write("No GPU preference saved; nothing to restore.\n")
+            return EXIT_OK
+        out.write(f"Preference {pci} adopted from the managed rule.\n")
+    ids = read_pci_ids(pci)
+    if ids is None:
+        err.write(f"restore: cannot read the PCI ids for {pci}; is the GPU present?\n")
+        return EXIT_NOTHING_READ
+    expected = rule_text(pci, ids[0], ids[1])
+    try:
+        if os.path.islink(managed_rule):
+            err.write("restore: the managed rule is a symlink; refusing.\n")
+            return EXIT_NOTHING_READ
+        if os.path.exists(managed_rule):
+            with open(managed_rule, encoding="utf-8", errors="replace") as f:
+                existing = f.read()
+            if existing == expected:
+                out.write(f"Managed rule already set for {pci}; nothing to write.\n")
+            elif parse_managed_rule(existing) is None:
+                err.write(
+                    "restore: the managed rule is not in gpu-switcher's format; "
+                    "remove it before restoring.\n"
+                )
+                return EXIT_NOTHING_READ
+            else:
+                backup = backup_rule_file(managed_rule)
+                if backup == "":
+                    err.write(
+                        "restore: backup of the managed rule failed; nothing changed.\n"
+                    )
+                    return EXIT_NOTHING_READ
+                retain_backups_for(managed_rule, BACKUP_KEEP)
+                _write_rule_file(managed_rule, expected)
+                out.write(f"Managed rule replaced for {pci} (backup: {backup}).\n")
+        else:
+            _write_rule_file(managed_rule, expected)
+            out.write(f"Managed rule written for {pci}.\n")
+    except OSError as error:
+        err.write(f"restore: {error}\n")
+        return EXIT_NOTHING_READ
+    ok, detail = _run_udev(udevadm, "control", "--reload-rules")
+    if not ok:
+        err.write(f"restore: udevadm reload-rules failed: {detail}\n")
+        return EXIT_NOTHING_READ
+    out.write("Udev rules reloaded.\n")
+    return EXIT_OK
+
+
+def cmd_reset(settings: Settings, out: IO[str], err: IO[str]) -> int:
+    """Remove the managed rule and the saved preference, then re-sync udev.
+
+    Rule-first so the runtime is automatic the moment the rule is gone; the
+    preference is dropped afterwards. A symlinked rule is refused.
+    """
+    udevadm = settings.udevadm or "udevadm"
+    managed_rule = managed_rule_path(settings.rule_dir)
+    pref_path = preference_path(settings.state_dir)
+    try:
+        if os.path.islink(managed_rule):
+            err.write("reset: the managed rule is a symlink; refusing.\n")
+            return EXIT_NOTHING_READ
+        if os.path.exists(managed_rule):
+            backup = backup_rule_file(managed_rule)
+            if backup == "":
+                err.write(
+                    "reset: backup of the managed rule failed; nothing removed.\n"
+                )
+                return EXIT_NOTHING_READ
+            retain_backups_for(managed_rule, BACKUP_KEEP)
+            os.unlink(managed_rule)
+            fsync_dir(os.path.dirname(managed_rule) or ".")
+            out.write(f"Managed rule removed (backup: {backup}).\n")
+        else:
+            out.write("No managed rule; already automatic.\n")
+        if preference.remove_preference(pref_path):
+            out.write("Preference removed.\n")
+    except OSError as error:
+        err.write(f"reset: {error}\n")
+        return EXIT_NOTHING_READ
+    ok, detail = _run_udev(udevadm, "control", "--reload-rules")
+    if ok:
+        ok, detail = _run_udev(udevadm, "trigger", "--subsystem-match=drm", "--settle")
+    if not ok:
+        err.write(f"reset: udevadm re-sync failed: {detail}\n")
+        return EXIT_NOTHING_READ
+    out.write("Udev rules reloaded.\n")
+    return EXIT_OK
 
 
 def _launch_window(argv: Sequence[str]) -> int:
@@ -235,9 +458,26 @@ def run(
     if request.command == "version":
         out.write(f"gpu-switcher {__version__}\n")
         return EXIT_OK
-
+    if request.command in ("restore", "reset"):
+        # restore and reset write system files: root only, and the
+        # configuration is read strictly (a broken configuration must not
+        # drive a write).
+        if os.geteuid() != 0:
+            err.write(f"gpu-switcher: {request.command!r} must be run as root.\n")
+            return EXIT_NOTHING_READ
+        try:
+            settings = load_settings()
+        except SettingsError as exc:
+            err.write(f"gpu-switcher: {exc}\n")
+            return EXIT_NOTHING_READ
+        i18n.configure(settings.locale_dir)
+        if request.command == "restore":
+            return cmd_restore(settings, out, err)
+        return cmd_reset(settings, out, err)
+    settings = try_load_settings()
+    i18n.configure(settings.locale_dir)
     try:
-        detection = detect.detect()
+        detection = detect.detect(settings)
     except Exception as exc:  # a missing lspci or sysfs is an answer, not a crash
         err.write(_("Detection failed: %s.") % exc + "\n")
         return EXIT_NOTHING_READ

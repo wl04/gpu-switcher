@@ -5,7 +5,34 @@ With a command the answer is printed in the terminal (see gpu_switcher.cli); wit
 none, the window opens. The front-end imports GTK only for the window, so
 `gpu-switcher list` works over ssh.
 """
+import os
 import sys
+
+
+def _strip_untrusted_python_paths() -> None:
+    pythonpath = os.environ.pop("PYTHONPATH", "")
+    if pythonpath:
+        untrusted = set()
+        for path in pythonpath.split(os.pathsep):
+            if path:
+                untrusted.add(path)
+                untrusted.add(os.path.abspath(path))
+        sys.path[:] = [p for p in sys.path if p not in untrusted]
+
+    import site
+
+    try:
+        user_site = site.getusersitepackages()
+    except AttributeError:
+        user_site = None
+    if isinstance(user_site, str):
+        sys.path[:] = [p for p in sys.path if p != user_site]
+    elif user_site is not None:
+        untrusted = set(user_site)
+        sys.path[:] = [p for p in sys.path if p not in untrusted]
+
+
+_strip_untrusted_python_paths()
 
 from gpu_switcher import cli
 

@@ -264,3 +264,9 @@ msgstr "Выбранный GPU больше не обнаружен; выпол�
 
 msgid "The managed udev rule could not be interpreted, so the configured GPU is unknown (this is not automatic selection). Apply a preference to replace or remove it."
 msgstr "Управляемое udev-правило не удалось разобрать, поэтому назначенный GPU неизвестен (это не автоматический выбор). Примените выбранную настройку, чтобы заменить или удалить правило."
+
+msgid "Saved preference: %s (apply it to update the udev rule)."
+msgstr "Sohrannyi ђыбор: %s (ђыбор ёЀь, чтобы ѓЀименить udev-ђыбор)."
+
+msgid "The switch could not be completed; the previous state was restored."
+msgstr "Ререз не сехпнь косжет пЀрхюсть; пЀрхжии сососядЋй березагрузить."

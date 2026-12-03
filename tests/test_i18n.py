@@ -86,6 +86,35 @@ class Localedirs(unittest.TestCase):
         else:
             self.assertEqual(len(dirs), 1)
 
+    def test_localedirs_puts_the_configured_dir_first(self) -> None:
+        dirs = i18n.localedirs("/opt/gpu-switcher/locale")
+        self.assertEqual(dirs[0], "/opt/gpu-switcher/locale")
+        self.assertIn(i18n.INSTALLED_LOCALE_DIR, dirs)
+
+    def test_localedirs_deduplicates_the_configured_dir(self) -> None:
+        src = os.path.abspath(
+            os.path.join(os.path.dirname(i18n.__file__), "..", "..", "data", "locale")
+        )
+        dirs = i18n.localedirs(src)
+        self.assertEqual(dirs[0], src)
+        self.assertEqual(dirs.count(src), 1)
+
+
+class ConfigureTranslator(unittest.TestCase):
+    def test_configure_rebinds_the_module_translator(self) -> None:
+        src = os.path.abspath(
+            os.path.join(os.path.dirname(i18n.__file__), "..", "..", "data", "locale")
+        )
+        saved = i18n._
+        try:
+            with _locale_env(LC_ALL="ru_RU.UTF-8"):
+                i18n.configure(src)
+                self.assertNotEqual(i18n._("In use now"), "In use now")
+            i18n.configure(src)
+            self.assertEqual(i18n._("In use now"), "In use now")
+        finally:
+            i18n._ = saved
+
 
 def _po(name: str) -> str:
     return os.path.join(os.path.dirname(i18n.__file__), "..", "..", "po", name)
