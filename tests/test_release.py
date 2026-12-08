@@ -28,7 +28,11 @@ elif args[0] == 'api':
         import subprocess
         subprocess.run(['git', '--git-dir', str(root / 'origin.git'), 'update-ref',
                         'refs/heads/main', (root / 'advance-main').read_text()], check=True)
-    print(json.dumps(json.loads((root / 'api.json').read_text())[args[1]]))
+    response = json.loads((root / 'api.json').read_text())[args[1]]
+    if isinstance(response, list):
+        request_count = (root / 'calls').read_text().splitlines().count(json.dumps(args))
+        response = response[min(request_count - 1, len(response) - 1)]
+    print(json.dumps(response))
 elif args[:2] == ['label', 'list']:
     print('release-candidate')
 elif args[:2] == ['pr', 'list']:
@@ -166,7 +170,7 @@ class ReleaseTest(unittest.TestCase):
         prefix = f"repos/{REPO}/actions"
         listing = f"{prefix}/workflows/{WORKFLOW}/runs?head_sha={sha}&per_page=1"
         jobs = f"{prefix}/runs/78/attempts/2/jobs"
-        responses = {
+        responses: dict[str, object] = {
             listing: {"workflow_runs": [] if failure == "missing run" else [record]},
             jobs: {"jobs": [job]},
         }
@@ -209,6 +213,15 @@ class ReleaseTest(unittest.TestCase):
         }
         if ci_failure == "API error":
             del responses[ci_listing]
+        if ci_failure == "new attempt":
+            responses[ci_listing] = [
+                {"workflow_runs": [ci_record]},
+                {
+                    "workflow_runs": [
+                        {**ci_record, "run_attempt": 4, "status": "in_progress"}
+                    ]
+                },
+            ]
         (self.home / "api.json").write_text(json.dumps(responses))
 
     def test_prepare_refuses_existing_branch_without_a_candidate_pr(self) -> None:
@@ -333,8 +346,10 @@ class ReleaseTest(unittest.TestCase):
             "missing vm",
             "wrong job SHA",
             "API error",
+            "new attempt",
         ):
             with self.subTest(failure=failure):
+                (self.home / "calls").unlink(missing_ok=True)
                 self.record_run(ci_failure=failure)
 
                 result = self.release("publish", "0.1.0-1", check=False)

@@ -15,6 +15,8 @@ class SelectJobsTest(unittest.TestCase):
         self.repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.env = {
             **os.environ,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_AUTHOR_NAME": "CI test",
             "GIT_AUTHOR_EMAIL": "test@example.invalid",
             "GIT_COMMITTER_NAME": "CI test",
@@ -42,6 +44,7 @@ class SelectJobsTest(unittest.TestCase):
             [sys.executable, str(SELECT_JOBS), base],
             cwd=self.repo,
             capture_output=True,
+            env=self.env,
             text=True,
             check=True,
             timeout=5,

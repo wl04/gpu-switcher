@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from dataclasses import dataclass
 from typing import Any
 
 DESKTOP_WORKFLOW = "desktop-preflight.yml"
@@ -26,9 +27,30 @@ def _api_rows(endpoint: str, field: str) -> list[dict[str, Any]]:
     return rows
 
 
+@dataclass(frozen=True)
+class VerifiedRun:
+    url: str
+    listing: str
+    run_id: int
+    attempt: int
+
+    def verify_current(self) -> None:
+        """Reject evidence superseded by a new run or rerun."""
+        runs = _api_rows(self.listing, "workflow_runs")
+        if not runs or (
+            runs[0]["id"],
+            runs[0]["run_attempt"],
+            runs[0]["status"],
+            runs[0]["conclusion"],
+        ) != (self.run_id, self.attempt, "completed", "success"):
+            raise ValueError(
+                f"{self.url} changed during release verification; try again"
+            )
+
+
 def _passing_run_jobs(
     repo: str, commit: str, workflow: str, *, allow_dispatch: bool = False
-) -> tuple[str, list[dict[str, Any]]]:
+) -> tuple[VerifiedRun, list[dict[str, Any]]]:
     api = f"repos/{repo}/actions"
     filters = "" if allow_dispatch else "&event=push&branch=main"
     listing = f"{api}/workflows/{workflow}/runs?head_sha={commit}{filters}&per_page=1"
@@ -50,7 +72,7 @@ def _passing_run_jobs(
         raise ValueError(f"{url} is not a successful {workflow} run for {commit}")
 
     attempt = f"{api}/runs/{run['id']}/attempts/{run['run_attempt']}/jobs"
-    return url, [
+    return VerifiedRun(url, listing, run["id"], run["run_attempt"]), [
         job
         for job in _api_rows(attempt, "jobs")
         if job["head_sha"] == commit
@@ -59,9 +81,9 @@ def _passing_run_jobs(
     ]
 
 
-def verify_desktop_run(repo: str, commit: str) -> str:
-    """Return the passing desktop run URL or raise ValueError."""
-    url, jobs = _passing_run_jobs(repo, commit, DESKTOP_WORKFLOW, allow_dispatch=True)
+def verify_desktop_run(repo: str, commit: str) -> VerifiedRun:
+    """Return the passing desktop run evidence or raise ValueError."""
+    run, jobs = _passing_run_jobs(repo, commit, DESKTOP_WORKFLOW, allow_dispatch=True)
     if any(
         job["name"] == "desktops"
         and any(
@@ -72,25 +94,27 @@ def verify_desktop_run(repo: str, commit: str) -> str:
         )
         for job in jobs
     ):
-        return url
-    raise ValueError(f"{url} has no passing desktop test step for {commit}")
+        return run
+    raise ValueError(f"{run.url} has no passing desktop test step for {commit}")
 
 
-def verify_ci_run(repo: str, commit: str) -> str:
-    """Return the passing main CI run URL or raise ValueError."""
-    url, jobs = _passing_run_jobs(repo, commit, CI_WORKFLOW)
+def verify_ci_run(repo: str, commit: str) -> VerifiedRun:
+    """Return the passing main CI evidence or raise ValueError."""
+    run, jobs = _passing_run_jobs(repo, commit, CI_WORKFLOW)
     missing = sorted(REQUIRED_CI_JOBS - {job["name"] for job in jobs})
     if missing:
         raise ValueError(
-            f"{url} has no passing {', '.join(missing)} job(s) for {commit}"
+            f"{run.url} has no passing {', '.join(missing)} job(s) for {commit}"
         )
-    return url
+    return run
 
 
 if __name__ == "__main__":
     try:
         desktop = verify_desktop_run(sys.argv[1], sys.argv[2])
         ci = verify_ci_run(sys.argv[1], sys.argv[2])
-        print(f"Desktop preflight: {desktop}\nRoutine CI: {ci}")
+        desktop.verify_current()
+        ci.verify_current()
+        print(f"Desktop preflight: {desktop.url}\nRoutine CI: {ci.url}")
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         sys.exit(f"release checks not verified: {exc}")
