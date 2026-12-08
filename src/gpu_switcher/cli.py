@@ -110,6 +110,13 @@ def gpu_rows(detection: detect.Detection) -> list[str]:
 def _rule_line(detection: detect.Detection) -> str:
     """What the managed rule on disk says, or what stopped it from being read."""
     _ = i18n._
+    if detection.rule_inactive:
+        return (
+            _(
+                "The saved GPU preference for %s is inactive. Resolve any conflicts and reapply it."
+            )
+            % detection.preferred_pci
+        )
     if detection.rule_state is detect.RuleState.ABSENT:
         return _("No managed rule (auto selection).")
     if detection.rule_state is detect.RuleState.UNREADABLE:

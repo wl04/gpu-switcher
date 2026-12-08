@@ -176,6 +176,10 @@ msgstr "The configured GPU (PCI %s) is not currently detected, so there is nothi
 msgid "Managed rule present."
 msgstr "Managed rule present."
 
+#, python-format
+msgid "The saved GPU preference for %s is inactive. Resolve any conflicts and reapply it."
+msgstr "The saved GPU preference for %s is inactive. Resolve any conflicts and reapply it."
+
 msgid "No managed rule (auto selection)."
 msgstr "No managed rule (auto selection)."
 

@@ -13,6 +13,8 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 
+from gpu_switcher.core.publication import PUBLICATION
+
 # ---------------------------------------------------------------------------
 # D-Bus error names: first-class, stable contract shared by the helper
 # (which replies with them) and the app (which displays the message). The
@@ -24,7 +26,12 @@ DBUS_ERROR_BUSY = f"{DBUS_ERROR_NAMESPACE}.Busy"
 
 # The one rule file gpu-switcher owns. Hand-written rules for the same tag are
 # possible, so they are reported as conflicts instead of being edited.
-MANAGED_RULE = "/etc/udev/rules.d/61-mutter-primary-gpu.rules"
+MANAGED_RULE = (
+    str(PUBLICATION.saved)
+    if PUBLICATION
+    else "/etc/udev/rules.d/61-mutter-primary-gpu.rules"
+)
+LIVE_RULE = str(PUBLICATION.live) if PUBLICATION else MANAGED_RULE
 
 # D-Bus timeout budget, shared by the helper and the app: the client's call
 # timeout must exceed the helper's worst case (interactive polkit dialog plus
@@ -171,7 +178,7 @@ def sets_preferred_gpu(line: str) -> bool:
 
 def scan_rules(
     rule_dirs: tuple[str, ...] = RULE_DIRS,
-    managed_rule: str = MANAGED_RULE,
+    managed_rule: str = LIVE_RULE,
 ) -> RuleScan:
     """Scan `*.rules` in `rule_dirs` for rules that set the preferred-GPU tag.
 
@@ -187,6 +194,10 @@ def scan_rules(
     """
     conflicts: list[str] = []
     unreadable: list[str] = []
+    if PUBLICATION and managed_rule == LIVE_RULE:
+        blocked = PUBLICATION.obstruction(rule_dirs)
+        if blocked is not None:
+            conflicts.append(str(blocked))
     seen: set[str] = set()
     for d in rule_dirs:
         try:
@@ -210,7 +221,7 @@ def scan_rules(
             except OSError:
                 unreadable.append(path)
                 continue
-            if any(
+            if path not in conflicts and any(
                 sets_preferred_gpu(line)
                 for line in join_continuations(text)
                 if not line.strip().startswith("#")

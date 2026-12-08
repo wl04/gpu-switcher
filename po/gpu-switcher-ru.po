@@ -176,6 +176,10 @@ msgstr "Назначенный GPU (PCI %s) не обнаружен в данн�
 msgid "Managed rule present."
 msgstr "Управляемое правило присутствует."
 
+#, python-format
+msgid "The saved GPU preference for %s is inactive. Resolve any conflicts and reapply it."
+msgstr "Сохранённое предпочтение для GPU %s не действует. Устраните конфликты и примените его ещё раз."
+
 msgid "No managed rule (auto selection)."
 msgstr "Управляемого правила нет (автовыбор)."
 

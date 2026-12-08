@@ -9,6 +9,7 @@
   wrapGAppsHook4,
   pciutils,
   systemd,
+  moduleIntegration ? false,
 }:
 
 stdenvNoCC.mkDerivation {
@@ -39,6 +40,13 @@ stdenvNoCC.mkDerivation {
       --replace-fail '"/usr/share/gpu-switcher/locale"' "\"$out/share/gpu-switcher/locale\""
     substituteInPlace "$site/gpu_switcher/helper/udev.py" \
       --replace-fail '"/usr/bin/udevadm"' '"${systemd}/bin/udevadm"'
+    ${lib.optionalString moduleIntegration ''
+      substituteInPlace "$site/gpu_switcher/core/publication.py" \
+        --replace-fail 'PUBLISH_RUNTIME_RULE = False' 'PUBLISH_RUNTIME_RULE = True'
+      substituteInPlace "$site/gpu_switcher/helper/udev.py" \
+        --replace-fail '[UDEVADM, "trigger", "--subsystem-match=drm", "--settle"]' \
+          '["${systemd}/bin/systemctl", "start", "gpu-switcher-drm-trigger.service"]'
+    ''}
     makeWrapper "$runtime/bin/python3" "$out/libexec/python" \
       --set GI_TYPELIB_PATH "$GI_TYPELIB_PATH"
     substituteInPlace "$out/share/dbus-1/system-services/com.github.wl04.gpu_switcher.Helper.service" \

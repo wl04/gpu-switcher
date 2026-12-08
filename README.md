@@ -69,10 +69,20 @@ nix build .#gpu-switcher
 ./result/bin/gpu-switcher status
 ```
 
-This installs nothing system-wide. The package includes GTK and the helper
-assets; building it does **not** register a system service or enable GPU
-switching on NixOS. NixOS activation and persistent switching are tracked in
+Building the package does not enable switching. To try the experimental NixOS
+integration, import `inputs.gpu-switcher.nixosModules.default` in your NixOS
+configuration and set `services.gpu-switcher.enable = true`. Rebuild once;
+subsequent Apply and Reset operations do not require another rebuild. Use the
+module-installed launcher, not an independently installed copy.
+
+The root helper saves the rule in `/var/lib/gpu-switcher`. At boot the module
+publishes it under `/run/udev/rules.d` before the display manager starts. A
+missing GPU or conflicting rule leaves the choice inactive; resolve the cause
+and Apply again. Disabling the module removes only its live rule; re-enabling
+restores the saved choice. Reset forgets that choice. The VM check covers this
+lifecycle, not physical GPU switching. Native dual-GPU validation is tracked in
 [#5](https://github.com/wl04/gpu-switcher/issues/5).
+For a one-boot trial with recovery steps, see [Try GPU selection on NixOS](docs/nixos-hardware-test.md).
 
 ### Upgrading
 
@@ -109,7 +119,7 @@ need it (see [Recovery](#recovery)).
    instead; you can also run it yourself:
 
 ```sh
-journalctl -b0 /usr/bin/gnome-shell | grep -E 'selected (as )?primary'
+journalctl -b "_UID=$(id -u)" | grep -E 'GPU /dev/dri/card[0-9]+ selected (as )?primary'
 ```
 
 ### In a terminal

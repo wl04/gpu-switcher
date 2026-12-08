@@ -85,6 +85,8 @@ def derive_state(detection: detect.Detection, outcome: Outcome) -> GpuState:
     """The state for a detection snapshot and the last Apply/Reset outcome."""
     if not detection.gnome_wayland:
         return GpuState.NOT_APPLICABLE
+    if detection.rule_inactive:
+        return GpuState.UNKNOWN
     if detection.conflicts or detection.rule_state in (
         detect.RuleState.UNRECOGNIZED,
         detect.RuleState.UNREADABLE,

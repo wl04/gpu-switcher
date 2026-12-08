@@ -41,6 +41,15 @@ jobs:
         run: make typecheck
 
   nix-package:
+    name: ${{ matrix.job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: nix-package
+            target: installed
+          - job: nixos-switching
+            target: nixos-switching
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -49,12 +58,19 @@ jobs:
       - name: Install Nix
         run: |
           sudo apt-get update
-          sudo apt-get install -y nix-bin nix-setup-systemd
-      - name: Check the installed Nix package
+          sudo apt-get install -y acl nix-bin nix-setup-systemd
+      - name: Grant Nix build users access to KVM
+        if: matrix.target == 'nixos-switching'
+        run: |
+          test -c /dev/kvm
+          sudo setfacl -m g:nixbld:rw /dev/kvm
+          sudo runuser -u nixbld1 -- test -w /dev/kvm
+      - name: Build and run the check
         # Ubuntu restricts the Nix daemon socket to the nix-users group.
         run: |
           sudo runuser -u "$(id -un)" -g nix-users -- \
-            nix --extra-experimental-features 'nix-command flakes' flake check --no-write-lock-file -L
+            nix --extra-experimental-features 'nix-command flakes' build --no-link --no-write-lock-file -L \
+              '.#checks.x86_64-linux.${{ matrix.target }}'
 
   packages:
     runs-on: ubuntu-latest

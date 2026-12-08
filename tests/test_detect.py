@@ -204,6 +204,18 @@ class GnomeWaylandSession(unittest.TestCase):
     def test_gnome_wayland_session_accepts_native_shell_with_a_card(self) -> None:
         self.assertTrue(detect.gnome_wayland_session(str(self.root)))
 
+    def test_gnome_wayland_session_accepts_wrapped_store_shell_only_for_native_peer(
+        self,
+    ) -> None:
+        exe = self.peer / "exe"
+        exe.unlink()
+        exe.symlink_to(
+            "/nix/store/" + "a" * 32 + "-gnome-shell-51/bin/.gnome-shell-wrapped"
+        )
+        self.assertTrue(detect.gnome_wayland_session(str(self.root)))
+        (self.peer / "cmdline").write_bytes(b"gnome-shell\x00--nested\x00")
+        self.assertFalse(detect.gnome_wayland_session(str(self.root)))
+
     def test_gnome_wayland_session_requires_live_connection_for_a_wayland_window(
         self,
     ) -> None:
@@ -438,6 +450,17 @@ class RunningPrimary(unittest.TestCase):
 
     def _stub(self, **kwargs: Any) -> Any:
         return mock.patch("gpu_switcher.detect.subprocess.run", **kwargs)
+
+    def test_running_primary_queries_verified_pid_and_wrapped_executable(self) -> None:
+        exe = "/nix/store/" + "a" * 32 + "-gnome-shell-51/bin/.gnome-shell-wrapped"
+        with (
+            self._stub(return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
+            mock.patch.object(detect, "_process_tree", return_value={}),
+        ):
+            self.assertEqual(detect.running_primary((321, exe)), (None, None))
+
+        self.assertIn("_PID=321", run.call_args.args[0])
+        self.assertIn(exe, run.call_args.args[0])
 
     def test_running_primary_returns_card_when_journal_has_selection_line(self) -> None:
         result = subprocess.CompletedProcess(
@@ -738,7 +761,8 @@ class DetectClassFilter(unittest.TestCase):
                 "gpu_switcher.detect.scan_rules", return_value=udev_rules.RuleScan()
             ),
             mock.patch(
-                "gpu_switcher.detect.gnome_wayland_session", return_value=gnome_wayland
+                "gpu_switcher.detect._session_peer",
+                return_value=(200, detect.JOURNAL_UNIT) if gnome_wayland else None,
             ),
         ):
             return detect.detect()
@@ -811,7 +835,10 @@ class DetectReportsDisplays(unittest.TestCase):
             mock.patch(
                 "gpu_switcher.detect.scan_rules", return_value=udev_rules.RuleScan()
             ),
-            mock.patch("gpu_switcher.detect.gnome_wayland_session", return_value=True),
+            mock.patch(
+                "gpu_switcher.detect._session_peer",
+                return_value=(200, detect.JOURNAL_UNIT),
+            ),
         ):
             return detect.detect()
 

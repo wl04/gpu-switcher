@@ -105,7 +105,7 @@ On a real GNOME/Wayland machine: run the app, apply a switch through the
 polkit prompt, restart the session, then confirm with
 
 ```sh
-journalctl -b0 /usr/bin/gnome-shell | grep -E 'selected (as )?primary'
+journalctl -b "_UID=$(id -u)" | grep -E 'GPU /dev/dri/card[0-9]+ selected (as )?primary'
 ```
 
 Also check that the packaged unit's sandbox (`ProtectSystem=strict`,
@@ -141,11 +141,14 @@ Expect `udev refresh: reload-rules, DRM trigger and tag check succeeded`.
 - Both paths build the same package; the version comes from the top entry of
   `debian/changelog`.
 
-For the x86-64 Linux Nix package, run `nix flake check -L`. Its installed-package
-check runs the CLI with a clean environment and imports GTK and the helper with
-the packaged isolated interpreter. It does not start the privileged service or
-exercise physical switching. Thanks to [remus-selea's packaging proposal](https://github.com/wl04/gpu-switcher/pull/1)
-for the Nix layout and runtime requirements.
+On x86-64 Linux, `nix build -L .#checks.x86_64-linux.installed` tests the installed
+CLI, GTK runtime and isolated helper interpreter. For the NixOS module run
+`nix build -L .#checks.x86_64-linux.nixos-switching` on a KVM-capable builder.
+It boots a disposable guest, exercises the system bus and polkit, checks live DRM
+tags across reboots, and switches between enabled, masked and disabled system
+configurations. No manual VM or access to the host display is required. Neither
+check verifies physical switching. Thanks to [remus-selea](https://github.com/wl04/gpu-switcher/pull/1)
+for identifying the NixOS packaging and persistence requirements.
 
 ## Releasing
 

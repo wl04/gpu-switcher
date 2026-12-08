@@ -452,6 +452,16 @@ class WindowBuildTest(unittest.TestCase):
         for connector in ("DP-1", "HDMI-A-1"):
             self.assertIn(connector, _label_texts(self.app.radios_by_gpu[CARD2]))
 
+    def test_apply_enables_retry_without_a_draft_when_saved_choice_is_inactive(
+        self,
+    ) -> None:
+        detection = _detection(preferred_pci=CARD1_PCI, rule_state=RuleState.VALID)
+        detection.rule_inactive = True
+        self.build(detection)
+
+        self.assertTrue(self.app.apply_btn.get_sensitive())
+        self.assertFalse(self.app.draft_label.get_visible())
+
     def test_select_auto_allows_recovery_when_saved_rule_is_unreadable(self) -> None:
         self.build(_detection(rule_state=RuleState.UNREADABLE))
         self.assertFalse(self.app.auto_radio.get_active())
