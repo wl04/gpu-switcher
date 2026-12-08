@@ -51,7 +51,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nix-bin nix-setup-systemd
       - name: Check the installed Nix package
-        run: nix --extra-experimental-features 'nix-command flakes' flake check --no-write-lock-file -L
+        # Ubuntu restricts the Nix daemon socket to the nix-users group.
+        run: |
+          sudo -u "$(id -un)" -g nix-users -- \
+            nix --extra-experimental-features 'nix-command flakes' flake check --no-write-lock-file -L
 
   packages:
     runs-on: ubuntu-latest
