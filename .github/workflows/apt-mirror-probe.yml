@@ -1,0 +1,74 @@
+name: APT mirror probe
+
+on:
+  pull_request:
+    paths: [.github/workflows/apt-mirror-probe.yml]
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        order: ['default canonical mit', 'canonical mit default', 'mit default canonical']
+    steps:
+      - name: Measure index and archive downloads
+        shell: bash
+        env:
+          PROBE_ORDER: ${{ matrix.order }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'sudo rm -rf -- "$work"' EXIT
+          chmod 755 "$work"
+
+          cp /etc/apt/sources.list.d/ubuntu.sources "$work/default.sources"
+          sed -E 's|^URIs:.*|URIs: https://archive.ubuntu.com/ubuntu/|' \
+            "$work/default.sources" > "$work/canonical.sources"
+          sed -E 's|^URIs:.*|URIs: https://mirrors.mit.edu/ubuntu/|' \
+            "$work/default.sources" > "$work/mit.sources"
+
+          probe() {
+            local mirror=$1 dir="$work/$1" index_status=0 archive_status=0
+            local start index_seconds archive_seconds=0
+            mkdir -p "$dir/lists" "$dir/archives"
+            local -a apt_options=(
+              -o "Dir::Etc::sourcelist=$work/$mirror.sources"
+              -o "Dir::Etc::sourceparts=-"
+              -o "Dir::State::lists=$dir/lists"
+              -o "Dir::Cache::archives=$dir/archives"
+              -o 'Dir::Cache::pkgcache='
+              -o 'Dir::Cache::srcpkgcache='
+              -o 'Acquire::Retries=0'
+            )
+
+            printf '\n=== %s ===\n' "$mirror"
+            awk '/^URIs:/ {print}' "$work/$mirror.sources"
+            start=$SECONDS
+            timeout 120s sudo apt-get "${apt_options[@]}" \
+              -o APT::Update::Error-Mode=any update || index_status=$?
+            index_seconds=$((SECONDS - start))
+            if (( index_status == 0 )); then
+              start=$SECONDS
+              timeout 180s sudo apt-get "${apt_options[@]}" -y --download-only install \
+                build-essential python3-gi libgtk-4-dev gettext debhelper dpkg-dev lintian \
+                || archive_status=$?
+              archive_seconds=$((SECONDS - start))
+            else
+              archive_status=skipped
+            fi
+
+            printf 'PROBE_RESULT %s indexes_s=%s indexes_exit=%s archives_s=%s archives_exit=%s\n' \
+              "$mirror" "$index_seconds" "$index_status" "$archive_seconds" "$archive_status"
+            printf '| %s | %ss (exit %s) | %ss (exit %s) |\n' \
+              "$mirror" "$index_seconds" "$index_status" "$archive_seconds" "$archive_status" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          printf '| Mirror | Index refresh | Archive download |\n| --- | ---: | ---: |\n' >> "$GITHUB_STEP_SUMMARY"
+          read -r -a mirrors <<< "$PROBE_ORDER"
+          for mirror in "${mirrors[@]}"; do
+            probe "$mirror"
+          done
