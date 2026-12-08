@@ -9,6 +9,21 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.select.outputs.packages }}
+      nixos_switching: ${{ steps.select.outputs.nixos_switching }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select conditional jobs
+        id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 tools/ci_changed_jobs.py "$BASE_SHA" >> "$GITHUB_OUTPUT"
   check:
     runs-on: ubuntu-latest
     steps:
@@ -41,15 +56,25 @@ jobs:
         run: make typecheck
 
   nix-package:
-    name: ${{ matrix.job }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - job: nix-package
-            target: installed
-          - job: nixos-switching
-            target: nixos-switching
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Nix
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y acl nix-bin nix-setup-systemd
+      - name: Build and run the check
+        # Ubuntu restricts the Nix daemon socket to the nix-users group.
+        run: |
+          sudo runuser -u "$(id -un)" -g nix-users -- \
+            nix --extra-experimental-features 'nix-command flakes' build --no-link --no-write-lock-file -L \
+              '.#checks.x86_64-linux.installed'
+
+  nixos-switching:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.nixos_switching != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,7 +85,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y acl nix-bin nix-setup-systemd
       - name: Grant Nix build users access to KVM
-        if: matrix.target == 'nixos-switching'
         run: |
           test -c /dev/kvm
           sudo setfacl -m g:nixbld:rw /dev/kvm
@@ -70,9 +94,11 @@ jobs:
         run: |
           sudo runuser -u "$(id -un)" -g nix-users -- \
             nix --extra-experimental-features 'nix-command flakes' build --no-link --no-write-lock-file -L \
-              '.#checks.x86_64-linux.${{ matrix.target }}'
+              '.#checks.x86_64-linux.nixos-switching'
 
   packages:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.packages != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

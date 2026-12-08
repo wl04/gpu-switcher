@@ -353,7 +353,8 @@ gpu-switcher/
 │   ├── screenshot.py                  # the GTK render that script drives
 │   ├── verify-helper-sandbox.sh       # probe the unit's sandbox on a real system
 │   ├── release.sh                     # prepare a release PR; publish a verified SHA
-│   └── verify_desktop_run.py          # check GitHub's desktop run, job and step
+│   ├── ci_changed_jobs.py             # select jobs from changed build inputs
+│   └── verify_release_checks.py       # check hosted CI and desktop evidence for a release SHA
 ├── .github/workflows/ci.yml           # routine checks on PRs and main
 ├── .github/workflows/desktop-preflight.yml  # merged release commits and manual runs
 ├── docs/screenshot.png

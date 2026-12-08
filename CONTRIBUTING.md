@@ -45,9 +45,23 @@ Run before every commit:
 - `make locale` — compile the gettext catalogs into the source tree.
 - `make package` — build the `.deb`.
 
-On every PR and push to `main`, [routine CI](.github/workflows/ci.yml) checks
-coverage without a display and on Xvfb, lint, types, both `.deb` builds, lintian
-and the systemd unit. It does **not** allocate a desktop runner.
+[Routine CI](.github/workflows/ci.yml) runs on every PR and push to `main`.
+It always runs the headless and Xvfb tests, lint and type checks, and the Nix
+installed-package check. Two jobs are conditional:
+
+| Changed paths | Debian `packages` | `nixos-switching` VM |
+| --- | --- | --- |
+| Repository docs only (not installed man pages or package metadata) | Skip | Skip |
+| `nix/`, `flake.nix`, or `flake.lock` only | Skip | Run |
+| Debian-only metadata, maintainer scripts, or Debian build/CI tools | Run | Skip |
+| Shared inputs, both platforms, workflow changes, or unknown paths | Run | Run |
+
+The selector compares the tested tree with the PR base or the previous `main`
+tip. It runs both jobs if the base is unavailable. The Debian job builds and
+lints both `.deb` variants, verifies the systemd unit, and uploads the packages.
+The NixOS job boots a KVM guest. Neither job runs the Docker desktop preflight.
+See [CI maintenance](docs/project-instructions.md#ci-maintenance) when changing
+build inputs or job names.
 
 The window tests are gated by `GPU_SWITCHER_GUI_TESTS=1` and skipped without it:
 they assemble the real window, so they need a display, and a developer's live
@@ -183,25 +197,32 @@ version includes the Debian revision (e.g. `0.6.0-1`).
 
 3. **Wait for the merged SHA.** Fast-forward your clean `main` with
    `git pull --ff-only` and confirm it is the release PR's merged commit. Check
-   the automatic run for that SHA:
+   the automatic runs for that SHA:
 
    ```sh
-   gh run list --workflow desktop-preflight.yml --commit "$(git rev-parse HEAD)"
-   gh run watch RUN_ID --exit-status
+   sha=$(git rev-parse HEAD)
+   gh run list --workflow ci.yml --branch main --event push --commit "$sha"
+   gh run list --workflow desktop-preflight.yml --commit "$sha"
+   gh run watch RUN_ID --exit-status  # repeat for both runs
    ```
 
-   If the run is missing or the `desktops` job was skipped, check the label and
-   merge SHA. For recovery, a maintainer can run
+   Check that routine CI ran and passed both `packages` and `nixos-switching`.
+   If either failed, fix the cause and verify the new release SHA, or rerun **all
+   jobs** for a transient failure. If either was skipped, inspect the path
+   selector and release diff; a green workflow with a skipped job is not enough.
+   If the desktop run is missing or skipped, check the label and merge SHA.
+   For desktop recovery, a maintainer can run
    `gh workflow run desktop-preflight.yml --ref main` and verify the resulting
    SHA. Don't dispatch again if the matching run is queued, running, or green.
    If `main` advances, review the new tip before choosing it for release.
 
 4. **Publish.** Both commands rebuild and lint the package from committed files
-   and require the latest `desktop-preflight.yml` run for that exact SHA to be
-   completed and successful, including its `desktops` job and SHA-specific test
-   step. Both commands reuse that result; neither starts Docker. Missing,
-   skipped, failed or unreadable evidence stops publication. The publish dry
-   run reads GitHub but creates no tag or release.
+   and require the latest eligible runs for that **exact SHA** to have passed:
+   the `packages` and `nixos-switching` jobs in the `ci.yml` push to `main`, and
+   the `desktops` job and SHA-specific test step in `desktop-preflight.yml`.
+   Both commands reuse the results; neither starts Docker. Missing, skipped,
+   failed, or unreadable evidence stops publication. The publish dry run reads
+   GitHub but creates no tag or release.
 
    ```sh
    tools/release.sh publish 0.6.0-1 --dry-run

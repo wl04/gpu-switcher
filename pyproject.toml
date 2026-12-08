@@ -26,7 +26,7 @@ ignore = ["E402", "E501", "RUF012", "UP031"]
 extraPaths = ["src"]
 
 [tool.mypy]
-files = ["src", "tests", "tools/verify_desktop_run.py"]
+files = ["src", "tests", "tools/ci_changed_jobs.py", "tools/verify_release_checks.py"]
 mypy_path = ["src"]
 ignore_missing_imports = true
 # Resolve modules as gpu_switcher.* (via mypy_path), not as top-level duplicates.
