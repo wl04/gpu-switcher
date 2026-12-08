@@ -139,6 +139,7 @@ class ReleaseTest(unittest.TestCase):
             "id": 78,
             "run_attempt": 2,
             "head_sha": "0" * 40 if failure == "stale commit" else sha,
+            "head_branch": "topic" if failure == "other push branch" else "main",
             "head_repository": {"full_name": REPO},
             "path": f".github/workflows/{WORKFLOW}",
             "event": event,
@@ -255,9 +256,15 @@ class ReleaseTest(unittest.TestCase):
             "skipped job",
             "skipped step",
             "other checkout",
+            "pull request",
+            "other push branch",
         ):
             with self.subTest(failure=failure):
-                self.record_run(failure)
+                event = {
+                    "pull request": "pull_request",
+                    "other push branch": "push",
+                }.get(failure, "workflow_dispatch")
+                self.record_run(failure, event=event)
 
                 result = self.release("publish", "0.1.0-1", "--dry-run", check=False)
 
@@ -270,7 +277,7 @@ class ReleaseTest(unittest.TestCase):
                 )
 
     def test_publish_checks_hosted_result_without_tagging_in_dry_run(self) -> None:
-        self.record_run(event="pull_request")
+        self.record_run(event="push")
 
         self.release("publish", "0.1.0-1", "--dry-run")
 

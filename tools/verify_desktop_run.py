@@ -33,9 +33,10 @@ def verify_desktop_run(repo: str, commit: str) -> str:
         raise ValueError(f"no {WORKFLOW} run for {commit}")
     run = runs[0]
     url = f"https://github.com/{repo}/actions/runs/{run['id']}"
+    main_push = run["event"] == "push" and run["head_branch"] == "main"
     if not (
         run["path"] == f".github/workflows/{WORKFLOW}"
-        and run["event"] in {"pull_request", "workflow_dispatch"}
+        and (main_push or run["event"] == "workflow_dispatch")
         and (run["head_repository"] or {}).get("full_name") == repo
         and run["head_sha"] == commit
         and run["status"] == "completed"

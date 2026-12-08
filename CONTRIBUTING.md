@@ -61,12 +61,12 @@ Use `make coverage` in place of `make test` for the same measured run as CI.
 
 ## Unattended GNOME and Plasma tests
 
-[Desktop preflight](.github/workflows/desktop-preflight.yml) runs automatically
-only on a **non-draft, same-repository PR into `main` labeled `release-candidate`**.
-Marking it ready, adding the label to an already-ready PR, reopening it, or
-pushing another candidate commit tests the PR **head SHA**, not GitHub's synthetic
-merge commit. Superseded runs for that PR are canceled. Ordinary PRs, draft PRs
-and `main` pushes start no Docker runner.
+[Desktop preflight](.github/workflows/desktop-preflight.yml) tests **the merged
+release commit on `main`**, not the PR head. A push to `main` that changes
+`debian/changelog` triggers a read-only lookup: Docker runs only if that exact
+SHA was introduced by a merged, same-repository PR labeled `release-candidate`.
+A direct changelog edit is not sufficient. Opening, updating, or marking a PR
+ready runs no desktop tests.
 
 Maintainers can test any branch explicitly with
 `gh workflow run desktop-preflight.yml --ref BRANCH` once the workflow exists
@@ -168,25 +168,31 @@ version includes the Debian revision (e.g. `0.6.0-1`).
    A dry run previews local sources without inspecting remote branches. Neither
    form pushes `main`, creates a tag, or publishes a release.
 
-2. **Review the candidate.** Mark the PR ready when the version and contents are
-   final. Wait for the desktop job to run and pass on the current head before
-   merging. A skipped job is not release evidence.
+2. **Review and merge.** Check the final version and changelog, keep the
+   `release-candidate` label, and wait for routine CI. Merge when ready. There
+   is no pre-merge desktop run to wait for.
 
-3. **Verify the commit to publish.** Update local `main` with `git pull --ff-only`.
-   If the merge, squash, or rebase produced a different SHA, run the desktop
-   workflow on the final `main` and wait for it. A green PR for another SHA does
-   not qualify:
+3. **Wait for the merged SHA.** Fast-forward your clean `main` with
+   `git pull --ff-only` and confirm it is the release PR's merged commit. Check
+   the automatic run for that SHA:
 
    ```sh
-   gh workflow run desktop-preflight.yml --ref main
    gh run list --workflow desktop-preflight.yml --commit "$(git rev-parse HEAD)"
+   gh run watch RUN_ID --exit-status
    ```
+
+   If the run is missing or the `desktops` job was skipped, check the label and
+   merge SHA. For recovery, a maintainer can run
+   `gh workflow run desktop-preflight.yml --ref main` and verify the resulting
+   SHA. Don't dispatch again if the matching run is queued, running, or green.
+   If `main` advances, review the new tip before choosing it for release.
 
 4. **Publish.** Both commands rebuild and lint the package from committed files
    and require the latest `desktop-preflight.yml` run for that exact SHA to be
    completed and successful, including its `desktops` job and SHA-specific test
-   step. Missing, skipped, failed or unreadable results stop publication. The
-   publish dry run **does** read GitHub; it creates no tag or release.
+   step. Both commands reuse that result; neither starts Docker. Missing,
+   skipped, failed or unreadable evidence stops publication. The publish dry
+   run reads GitHub but creates no tag or release.
 
    ```sh
    tools/release.sh publish 0.6.0-1 --dry-run

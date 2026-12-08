@@ -143,7 +143,7 @@ or reboot. Architecture details are in [DESIGN.md](DESIGN.md).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and routine CI.
 The [release process](CONTRIBUTING.md#releasing) runs the packaged app under
-GNOME and Plasma for release candidates, or on a maintainer's explicit request.
+GNOME and Plasma on the merged release commit, or on a maintainer's explicit request.
 Planned work is in [ROADMAP.md](ROADMAP.md).
 
 ## License

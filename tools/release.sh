@@ -159,7 +159,7 @@ open_candidate() {
     printf 'Prepared %s at %s (PR #%s)\n' "$branch" "$tip" "$number"
   else
     gh pr create --repo "$repo" --base main --head "$branch" --draft --label "$label" \
-      --title "Release $version" --body 'Mark this versioned candidate ready for review to run the desktop preflight.'
+      --title "Release $version" --body 'Review the version and changelog before merging. The desktop preflight runs on the merged commit before publication.'
   fi
 }
 

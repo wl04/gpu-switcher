@@ -355,7 +355,7 @@ gpu-switcher/
 │   ├── release.sh                     # prepare a release PR; publish a verified SHA
 │   └── verify_desktop_run.py          # check GitHub's desktop run, job and step
 ├── .github/workflows/ci.yml           # routine checks on PRs and main
-├── .github/workflows/desktop-preflight.yml  # release candidates and manual runs
+├── .github/workflows/desktop-preflight.yml  # merged release commits and manual runs
 ├── docs/screenshot.png
 ├── Makefile  pyproject.toml  requirements-dev.txt
 ├── DESIGN.md                       # this file

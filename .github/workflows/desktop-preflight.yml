@@ -1,29 +1,54 @@
 name: Desktop preflight
 
 on:
-  pull_request:
+  push:
     branches: [main]
-    types: [opened, reopened, ready_for_review, labeled, synchronize]
+    paths: [debian/changelog]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
+  release-merge:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      pull-requests: read
+    outputs:
+      matched: ${{ steps.lookup.outputs.matched }}
+    steps:
+      - name: Identify the release PR that merged at this SHA
+        id: lookup
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          merges=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls?per_page=100" --jq '
+            .[] | select(.merged_at != null and .base.ref == "main" and
+                         .head.repo.full_name == .base.repo.full_name and
+                         any(.labels[]; .name == "release-candidate"))
+            | "\(.base.repo.full_name)@\(.merge_commit_sha)"')
+          if grep -Fxq "$GITHUB_REPOSITORY@$GITHUB_SHA" <<< "$merges"; then
+            echo 'matched=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matched=false' >> "$GITHUB_OUTPUT"
+          fi
+
   desktops:
+    needs: release-merge
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (!github.event.pull_request.draft &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
-       contains(github.event.pull_request.labels.*.name, 'release-candidate') &&
-       (github.event.action != 'labeled' || github.event.label.name == 'release-candidate'))
+      !cancelled() && (github.event_name == 'workflow_dispatch' ||
+        (needs.release-merge.result == 'success' && needs.release-merge.outputs.matched == 'true'))
+    permissions:
+      contents: read
     concurrency:
-      group: desktop-preflight-${{ github.event.pull_request.number || github.ref }}
+      group: desktop-preflight-${{ github.sha }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      CANDIDATE_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
