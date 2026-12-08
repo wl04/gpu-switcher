@@ -53,7 +53,7 @@ jobs:
       - name: Check the installed Nix package
         # Ubuntu restricts the Nix daemon socket to the nix-users group.
         run: |
-          sudo -u "$(id -un)" -g nix-users -- \
+          sudo runuser -u "$(id -un)" -g nix-users -- \
             nix --extra-experimental-features 'nix-command flakes' flake check --no-write-lock-file -L
 
   packages:
