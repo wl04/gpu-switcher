@@ -1,12 +1,12 @@
-{ testers }:
+{ testers, gpuSwitcherModule }:
 
 testers.runNixOSTest {
   name = "gpu-switcher-nixos";
 
   nodes.machine = { lib, pkgs, ... }: {
-    imports = [ ./module.nix ];
+    imports = [ gpuSwitcherModule ];
     services.gpu-switcher.enable = true;
-    virtualisation.qemu.options = [ "-vga none" "-device VGA,addr=12.0" ];
+    virtualisation.qemu.options = [ "-vga none" "-device VGA,addr=12.0" "-device VGA,addr=13.0" ];
     boot.kernelModules = [ "bochs" ];
     users.users.requester.isNormalUser = true;
     users.users.denied.isNormalUser = true;
@@ -29,8 +29,14 @@ testers.runNixOSTest {
     machine.wait_for_unit("multi-user.target")
     pci = "0000:00:12.0"
     live = "/run/udev/rules.d/61-mutter-primary-gpu.rules"
-    card = machine.succeed(f"basename /sys/bus/pci/devices/{pci}/drm/card[0-9]*").strip()
-    current = f"udevadm info -q property /dev/dri/{card} | grep '^CURRENT_TAGS=.*:mutter-device-preferred-primary:'"
+    other_pci = "0000:00:13.0"
+
+    def tagged(address: str) -> str:
+        drm = f"/sys/bus/pci/devices/{address}/drm/card[0-9]*"
+        return f"udevadm info -q property {drm} | grep '^CURRENT_TAGS=.*:mutter-device-preferred-primary:'"
+
+    current = tagged(pci)
+    other = tagged(other_pci)
     bus = "com.github.wl04.gpu_switcher.Helper"
     obj = "/com/github/wl04/gpu_switcher/Helper"
 
@@ -44,6 +50,7 @@ testers.runNixOSTest {
         machine.wait_for_unit("multi-user.target")
 
     machine.succeed(f"gpu-switcher list | grep -F '{pci}'")
+    machine.succeed(f"gpu-switcher list | grep -F '{other_pci}'")
     machine.fail("systemctl is-active gpu-switcher-helper.service")
     denied = call("denied", "SetPrimary", f"ss {pci} en")
     assert 'false "Authorization was denied' in denied, denied
@@ -57,6 +64,14 @@ testers.runNixOSTest {
     applied = call("requester", "SetPrimary", f"ss {pci} en")
     assert applied.startswith('bssb true ') and applied.strip().endswith(' true'), applied
     machine.succeed(current)
+    machine.fail(other)
+    moved = call("requester", "SetPrimary", f"ss {other_pci} en")
+    assert moved.startswith('bssb true ') and moved.strip().endswith(' true'), moved
+    machine.succeed(other)
+    machine.fail(current)
+    restored = call("requester", "SetPrimary", f"ss {pci} en")
+    assert restored.startswith('bssb true ') and restored.strip().endswith(' true'), restored
+    machine.fail(other)
     reboot()
     machine.succeed(current)
 
@@ -83,6 +98,7 @@ testers.runNixOSTest {
     reboot()
     machine.succeed(f"test ! -e {live}")
     machine.fail(current)
+    machine.fail(other)
     machine.succeed(f"echo '# owned by the administrator' > {live}")
     switch(base + "/specialisation/disabled")
     machine.succeed(f"grep -Fx '# owned by the administrator' {live}")

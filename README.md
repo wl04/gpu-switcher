@@ -82,6 +82,7 @@ and Apply again. Disabling the module removes only its live rule; re-enabling
 restores the saved choice. Reset forgets that choice. The VM check covers this
 lifecycle, not physical GPU switching. Native dual-GPU validation is tracked in
 [#5](https://github.com/wl04/gpu-switcher/issues/5).
+For a one-boot trial with recovery steps, see [Try GPU selection on NixOS](docs/nixos-hardware-test.md).
 
 ### Upgrading
 

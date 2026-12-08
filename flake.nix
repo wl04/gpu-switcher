@@ -3,7 +3,7 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
-  outputs = { nixpkgs, ... }:
+  outputs = { self, nixpkgs, ... }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
@@ -17,7 +17,9 @@
       };
       checks.${system} = {
         installed = pkgs.callPackage ./nix/check-installed.nix { inherit package; };
-        nixos-switching = pkgs.callPackage ./nix/check-switching.nix { };
+        nixos-switching = pkgs.callPackage ./nix/check-switching.nix {
+          gpuSwitcherModule = self.nixosModules.default;
+        };
       };
     };
 }
