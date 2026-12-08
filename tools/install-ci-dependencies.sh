@@ -33,9 +33,9 @@ for mirror in canonical runner-default; do
     )
 
     printf 'Fetching CI dependencies via %s\n' "$mirror" >&2
-    if timeout --kill-after=10s 120s sudo apt-get "${apt_options[@]}" \
+    if sudo timeout --kill-after=10s 120s apt-get "${apt_options[@]}" \
         -o APT::Update::Error-Mode=any update &&
-        timeout --kill-after=10s 180s sudo apt-get "${apt_options[@]}" \
+        sudo timeout --kill-after=10s 180s apt-get "${apt_options[@]}" \
             --download-only install -y "$@"; then
         # Retry fetching, never a partially applied installation.
         sudo apt-get "${apt_options[@]}" --no-download install -y "$@"

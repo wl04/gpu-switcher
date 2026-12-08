@@ -19,9 +19,23 @@ for arg do
         --no-download) stage=install ;;
     esac
 done
-grep -Fxq 'Suites: resolute resolute-updates resolute-security' "$sources"
-grep -Fxq 'Signed-By: /example/ubuntu-archive-keyring.gpg' "$sources"
-uri=$(awk '/^URIs:/ {print $2}' "$sources")
+grep -Fxq 'Suites: resolute resolute-updates' "$sources"
+grep -Fxq 'Suites: resolute-security' "$sources"
+[[ $(grep -Fxc 'Signed-By: /example/ubuntu-archive-keyring.gpg' "$sources") == 2 ]]
+mapfile -t uris < <(awk '/^URIs:/ {print $2}' "$sources")
+[[ ${#uris[@]} == 2 ]]
+uri=${uris[0]}
+case "$uri" in
+    https://archive.ubuntu.com/ubuntu/) [[ ${uris[1]} == "$uri" ]] ;;
+    https://runner.example/ubuntu/) [[ ${uris[1]} == https://security.example/ubuntu/ ]] ;;
+    *) exit 1 ;;
+esac
+case "$stage" in
+    update) [[ ${APT_DEADLINE:-} == 120s ]] ;;
+    download) [[ ${APT_DEADLINE:-} == 180s ]] ;;
+    install) [[ -z ${APT_DEADLINE:-} ]] ;;
+    *) exit 1 ;;
+esac
 printf '%s %s\\n' "$uri" "$stage" >> "$APT_LOG"
 case "$uri $stage" in
     "https://archive.ubuntu.com/ubuntu/ $CANONICAL_FAILURE") exit 124 ;;
@@ -41,13 +55,21 @@ class InstallCiDependenciesTests(unittest.TestCase):
         self.sources = self.workspace / "ubuntu.sources"
         self.sources.write_text(
             f"Types: deb\nURIs: {DEFAULT}\n"
-            "Suites: resolute resolute-updates resolute-security\n"
+            "Suites: resolute resolute-updates\n"
+            "Signed-By: /example/ubuntu-archive-keyring.gpg\n\n"
+            "Types: deb\nURIs: https://security.example/ubuntu/\n"
+            "Suites: resolute-security\n"
             "Signed-By: /example/ubuntu-archive-keyring.gpg\n",
             encoding="utf-8",
         )
         self.log = self.workspace / "apt.log"
         for name, script in {
-            "sudo": '#!/usr/bin/env bash\nexec "$@"\n',
+            "sudo": '#!/usr/bin/env bash\nSIMULATED_ROOT=1 exec "$@"\n',
+            "timeout": (
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                "[[ ${SIMULATED_ROOT:-} == 1 && $1 == --kill-after=10s ]]\n"
+                'export APT_DEADLINE=$2\nshift 2\nexec "$@"\n'
+            ),
             "apt-get": FAKE_APT_GET,
         }.items():
             command = self.workspace / name
