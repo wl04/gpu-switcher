@@ -6,6 +6,8 @@ SHELL := /bin/bash
 # entry), so it is also what the man page header is rendered from — see
 # tools/render-man.sh.
 CHANGELOG := debian/changelog
+PREFIX ?= /usr
+PYTHON_SITE ?= $(PREFIX)/lib/python3/dist-packages
 
 # The languages the project ships are the .po files sitting in po/: adding a
 # translation means adding a file, not editing this build (or the packaging
@@ -95,34 +97,29 @@ install:
 	@test -n "$(DESTDIR)" || { echo "error: install requires DESTDIR=…"; exit 1; }
 	@test -n "$(LANGUAGES)" || { echo "error: no po/gpu-switcher-<lang>.po found" >&2; exit 1; }
 	for lang in $(LANGUAGES); do \
-	  msgfmt -o data/locale/$$lang/LC_MESSAGES/gpu-switcher.mo po/gpu-switcher-$$lang.po; \
-	  install -D -m 0644 data/locale/$$lang/LC_MESSAGES/gpu-switcher.mo \
-	    $(DESTDIR)/usr/share/gpu-switcher/locale/$$lang/LC_MESSAGES/gpu-switcher.mo; \
+	  catalog="$(DESTDIR)$(PREFIX)/share/gpu-switcher/locale/$$lang/LC_MESSAGES"; \
+	  install -d "$$catalog" && msgfmt -o "$$catalog/gpu-switcher.mo" "po/gpu-switcher-$$lang.po" || exit 1; \
 	done
-	install -D -m 0755 src/wrapper/gpu-switcher $(DESTDIR)/usr/bin/gpu-switcher
-	# The whole package (core/ and helper/ subpackages) goes to the standard
-	# dist-packages location; /usr/bin/python3 finds it without a sys.path hack.
+	install -D -m 0755 src/wrapper/gpu-switcher $(DESTDIR)$(PREFIX)/bin/gpu-switcher
 	for f in $$(find src/gpu_switcher -name '*.py' | sort); do \
-	  install -D -m 0644 $$f $(DESTDIR)/usr/lib/python3/dist-packages/$${f#src/}; \
+	  install -D -m 0644 "$$f" "$(DESTDIR)$(PYTHON_SITE)/$${f#src/}" || exit 1; \
 	done
-	install -D -m 0644 data/gpu-switcher.desktop $(DESTDIR)/usr/share/applications/com.github.wl04.gpu-switcher.desktop
-	install -D -m 0644 data/icons/gpu-switcher.svg $(DESTDIR)/usr/share/icons/hicolor/scalable/apps/com.github.wl04.gpu-switcher.svg
-	install -D -m 0644 data/icons/symbolic/gpu-switcher-symbolic.svg $(DESTDIR)/usr/share/icons/hicolor/symbolic/apps/com.github.wl04.gpu-switcher-symbolic.svg
-	install -D -m 0644 data/locale/en/LC_MESSAGES/gpu-switcher.mo $(DESTDIR)/usr/share/gpu-switcher/locale/en/LC_MESSAGES/gpu-switcher.mo
-	install -D -m 0644 data/locale/ru/LC_MESSAGES/gpu-switcher.mo $(DESTDIR)/usr/share/gpu-switcher/locale/ru/LC_MESSAGES/gpu-switcher.mo
-	install -D -m 0644 data/polkit/gpu-switcher.policy $(DESTDIR)/usr/share/polkit-1/actions/gpu-switcher.policy
+	install -D -m 0644 data/gpu-switcher.desktop $(DESTDIR)$(PREFIX)/share/applications/com.github.wl04.gpu-switcher.desktop
+	install -D -m 0644 data/icons/gpu-switcher.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/com.github.wl04.gpu-switcher.svg
+	install -D -m 0644 data/icons/symbolic/gpu-switcher-symbolic.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/symbolic/apps/com.github.wl04.gpu-switcher-symbolic.svg
+	install -D -m 0644 data/polkit/gpu-switcher.policy $(DESTDIR)$(PREFIX)/share/polkit-1/actions/gpu-switcher.policy
 	# D-Bus activation: service file (name <service>.service) plus the
 	# system-bus policy that lets root own the helper's name.
-	install -D -m 0644 data/dbus/com.github.wl04.gpu_switcher.Helper.service $(DESTDIR)/usr/share/dbus-1/system-services/com.github.wl04.gpu_switcher.Helper.service
-	install -D -m 0644 data/dbus/system.d/com.github.wl04.gpu_switcher.Helper.conf $(DESTDIR)/usr/share/dbus-1/system.d/com.github.wl04.gpu_switcher.Helper.conf
+	install -D -m 0644 data/dbus/com.github.wl04.gpu_switcher.Helper.service $(DESTDIR)$(PREFIX)/share/dbus-1/system-services/com.github.wl04.gpu_switcher.Helper.service
+	install -D -m 0644 data/dbus/system.d/com.github.wl04.gpu_switcher.Helper.conf $(DESTDIR)$(PREFIX)/share/dbus-1/system.d/com.github.wl04.gpu_switcher.Helper.conf
 	# systemd unit for the helper (D-Bus activation via SystemdService=).
-	install -D -m 0644 debian/gpu-switcher-helper.service $(DESTDIR)/usr/lib/systemd/system/gpu-switcher-helper.service
+	install -D -m 0644 debian/gpu-switcher-helper.service $(DESTDIR)$(PREFIX)/lib/systemd/system/gpu-switcher-helper.service
 	# Debian docs: copyright stays plain text (dh_installdocs/dh_compress and
 	# the plain build handle the changelog and man page).
-	install -D -m 0644 debian/copyright $(DESTDIR)/usr/share/doc/gpu-switcher/copyright
+	install -D -m 0644 debian/copyright $(DESTDIR)$(PREFIX)/share/doc/gpu-switcher/copyright
 	# Guard: every .py file under src/gpu_switcher must have been installed.
 	for f in $$(find src/gpu_switcher -name '*.py'); do \
-	  [ -f "$(DESTDIR)/usr/lib/python3/dist-packages/$${f#src/}" ] || { \
+	  [ -f "$(DESTDIR)$(PYTHON_SITE)/$${f#src/}" ] || { \
 	    echo "error: $$f is missing from the install" >&2; exit 1; \
 	  }; \
 	done
