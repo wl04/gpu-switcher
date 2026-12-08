@@ -308,10 +308,7 @@ class StatusLines(unittest.TestCase):
     def test_status_says_the_tool_does_not_apply_outside_gnome_wayland(self) -> None:
         lines = cli.status_lines(_detection(gnome_wayland=False))
         self.assertIn(
-            _text(
-                "Not running in a GNOME Wayland session - this build only "
-                "supports GNOME."
-            ),
+            _text("Read-only: switching requires a native GNOME Wayland session."),
             lines,
         )
 

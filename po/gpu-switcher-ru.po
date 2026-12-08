@@ -32,8 +32,8 @@ msgstr "Назначенный GPU (не обнаружен в данный мо
 msgid "No GPUs detected."
 msgstr "GPU не обнаружены."
 
-msgid "Not running in a GNOME Wayland session - this build only supports GNOME."
-msgstr "Не запущено в сессии GNOME Wayland - эта сборка поддерживает только GNOME."
+msgid "Read-only: switching requires a native GNOME Wayland session."
+msgstr "Только просмотр: для переключения нужен сеанс GNOME Wayland на физической видеокарте."
 
 msgid "Running primary: unknown (verify in the journal after restart)."
 msgstr "Основной GPU сейчас: неизвестно (проверьте в журнале после перезапуска)."

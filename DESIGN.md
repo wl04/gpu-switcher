@@ -153,12 +153,11 @@ available.
    while the system one is restricted to `adm` / `systemd-journal` members on many
    distros. mutter logs `GPU /dev/dri/cardN selected primary given udev rule` in
    rule mode and `Boot VGA GPU /dev/dri/cardN selected as primary` in auto mode.
-   The pid is scoped to the single gnome-shell pid owned by our uid (read from
-   `/proc/<pid>/status`), with no logind round trip; other users'/sessions' shells
-   never count, and the query is bounded to that shell's start time so an earlier
-   session's choice never answers for this one. Selection lines are matched by the
-   app: `journalctl --grep` needs a PCRE2-capable build.
-   Zero or multiple in-scope pids leave the running primary unknown.
+   The app queries the journal only on a verified native GNOME display. It
+   matches the single `gnome-shell` PID owned by the current UID (from
+   `/proc/<pid>` ownership) and bounds the query to that Shell's start time.
+   Zero or multiple matching PIDs leave the running primary unknown. The app
+   matches selection lines itself: `journalctl --grep` requires a PCRE2 build.
 4. **Configured preference**: the managed rule's `KERNELS` value, plus the
    conflict scan (the root helper repeats it authoritatively).
 5. **Tag evidence**: `udevadm info --query=property` reports the TAGS list udev
@@ -167,10 +166,17 @@ available.
    only when a rule and a configured card exist; "udev could not be asked" is kept
    apart from "udev does not carry the tag", and the evidence is only ever used to
    make the diagnosis worse, never better (a tag can survive a reload that failed).
-6. **Session guard**: if the session is not GNOME/Wayland
-   (`XDG_SESSION_TYPE=wayland` and `XDG_CURRENT_DESKTOP` is GNOME, or
-   `gnome-shell` present when it is unset) — warning banner, privileged
-   actions disabled.
+6. **Session guard**: a Wayland session with a GNOME (or unset) desktop name is
+   eligible only if the current Wayland socket's peer is this user's `gnome-shell`,
+   has a primary `/dev/dri/cardN` descriptor open, and is not running in a
+   nested, headless, devkit or virtual-monitor mode. An SSH environment, an
+   inherited `WAYLAND_SOCKET`, or missing peer evidence leaves the app read-only.
+   The GUI must also be using GDK's Wayland backend with an open connection to
+   that socket; an inherited display name cannot authorize an X11 window.
+   Otherwise the inventory and saved preference remain available without a
+   running-GPU badge. Apply (including auto), logout and reboot recheck the
+   session before dispatch and refresh stale controls. This UI check does not
+   replace helper-side polkit.
 
 ### Commands in a terminal
 

@@ -109,8 +109,10 @@ gpu-switcher version   # the version of the package
 
 `list` prints the full device name and labels both **In use now** and **Preferred
 (configured)** when applicable. It lists connected outputs and omits display
-status if the kernel did not report it. `status` reports the managed rule, the
-udev tag, and the running adapter. Neither command changes the preference.
+status if the kernel did not report it. `status` reports the managed rule.
+It reports the running adapter and the configured card's udev tag only in a
+verified native GNOME Wayland session, not over SSH or in a virtual desktop.
+Neither command changes the preference.
 
 ## Recovery
 

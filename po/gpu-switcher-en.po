@@ -32,8 +32,8 @@ msgstr "Configured GPU (not currently detected)"
 msgid "No GPUs detected."
 msgstr "No GPUs detected."
 
-msgid "Not running in a GNOME Wayland session - this build only supports GNOME."
-msgstr "Not running in a GNOME Wayland session - this build only supports GNOME."
+msgid "Read-only: switching requires a native GNOME Wayland session."
+msgstr "Read-only: switching requires a native GNOME Wayland session."
 
 msgid "Running primary: unknown (verify in the journal after restart)."
 msgstr "Running primary: unknown (verify in the journal after restart)."

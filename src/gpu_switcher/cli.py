@@ -184,12 +184,7 @@ def status_lines(detection: detect.Detection) -> list[str]:
     if not detection.gnome_wayland:
         # The rule is on disk whatever the desktop is, but which adapter runs and
         # what the rule adds up to are GNOME questions.
-        lines.append(
-            _(
-                "Not running in a GNOME Wayland session - this build only "
-                "supports GNOME."
-            )
-        )
+        lines.append(_("Read-only: switching requires a native GNOME Wayland session."))
         return lines
     tag = _tag_line(detection)
     if tag is not None:

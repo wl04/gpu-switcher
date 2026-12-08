@@ -7,11 +7,13 @@ stubbed; the real commands are covered by the manual end-to-end check.
 """
 
 import os
+import socket
 import subprocess
 import tempfile
 import time
 import types
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -160,7 +162,7 @@ class IsGnomeWayland(unittest.TestCase):
         self.assertFalse(detect.is_gnome_wayland("x11", "GNOME", True))
 
     def test_is_gnome_wayland_returns_false_when_shell_missing(self) -> None:
-        # XDG_CURRENT_DESKTOP unset: gnome-shell presence is the fallback.
+        # An unset desktop name alone cannot identify the compositor.
         self.assertFalse(detect.is_gnome_wayland("wayland", "", False))
 
     def test_is_gnome_wayland_returns_false_for_kde_wayland_with_gnome_installed(
@@ -168,10 +170,91 @@ class IsGnomeWayland(unittest.TestCase):
     ) -> None:
         self.assertFalse(detect.is_gnome_wayland("wayland", "KDE", True))
 
-    def test_is_gnome_wayland_falls_back_to_shell_presence_when_desktop_unset(
+    def test_is_gnome_wayland_accepts_verified_peer_when_desktop_unset(self) -> None:
+        self.assertTrue(detect.is_gnome_wayland("wayland", "", True))
+
+    def test_is_gnome_wayland_rejects_unverified_peer_with_gnome_desktop(self) -> None:
+        self.assertFalse(detect.is_gnome_wayland("wayland", "GNOME", False))
+
+
+class GnomeWaylandSession(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        listener = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        listener.bind(str(self.root / "wayland-test"))
+        listener.listen(8)
+        self.peer = self.root / str(os.getpid())
+        (self.peer / "fd").mkdir(parents=True)
+        (self.peer / "exe").symlink_to("/usr/bin/gnome-shell")
+        (self.peer / "cmdline").write_bytes(b"gnome-shell\x00--mode=ubuntu\x00")
+        (self.peer / "fd/3").symlink_to("/dev/dri/card1")
+        self.enterContext(
+            mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_SESSION_TYPE": "wayland",
+                    "XDG_CURRENT_DESKTOP": "ubuntu:GNOME",
+                    "XDG_RUNTIME_DIR": str(self.root),
+                    "WAYLAND_DISPLAY": "wayland-test",
+                },
+                clear=True,
+            )
+        )
+
+    def test_gnome_wayland_session_accepts_native_shell_with_a_card(self) -> None:
+        self.assertTrue(detect.gnome_wayland_session(str(self.root)))
+
+    def test_gnome_wayland_session_requires_live_connection_for_a_wayland_window(
         self,
     ) -> None:
-        self.assertTrue(detect.is_gnome_wayland("wayland", "", True))
+        self.assertFalse(
+            detect.gnome_wayland_session(str(self.root), window_is_wayland=True)
+        )
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(str(self.root / "wayland-test"))
+            self.assertTrue(
+                detect.gnome_wayland_session(str(self.root), window_is_wayland=True)
+            )
+
+    def test_gnome_wayland_session_refuses_native_environment_for_non_wayland_window(
+        self,
+    ) -> None:
+        self.assertFalse(
+            detect.gnome_wayland_session(str(self.root), window_is_wayland=False)
+        )
+
+    def test_gnome_wayland_session_rejects_virtual_shell_even_with_a_card(self) -> None:
+        for flag in ("--headless", "--nested", "--devkit", "--virtual-monitor=800x600"):
+            with self.subTest(flag=flag):
+                (self.peer / "cmdline").write_bytes(
+                    f"gnome-shell\x00{flag}\x00".encode()
+                )
+                self.assertFalse(detect.gnome_wayland_session(str(self.root)))
+
+    def test_gnome_wayland_session_rejects_shell_with_only_a_render_node(self) -> None:
+        (self.peer / "fd/3").unlink()
+        (self.peer / "fd/3").symlink_to("/dev/dri/renderD128")
+
+        self.assertFalse(detect.gnome_wayland_session(str(self.root)))
+
+    def test_gnome_wayland_session_rejects_other_compositor_even_without_desktop_name(
+        self,
+    ) -> None:
+        del os.environ["XDG_CURRENT_DESKTOP"]
+        (self.peer / "exe").unlink()
+        (self.peer / "exe").symlink_to("/usr/bin/kwin_wayland")
+
+        self.assertFalse(detect.gnome_wayland_session(str(self.root)))
+
+    def test_gnome_wayland_session_refuses_ambiguous_or_missing_display(self) -> None:
+        for overrides in (
+            {"WAYLAND_SOCKET": "9"},
+            {"WAYLAND_DISPLAY": "absent"},
+            {"SSH_CONNECTION": "remote"},
+            {"XDG_CURRENT_DESKTOP": "KDE"},
+        ):
+            with self.subTest(env=overrides), mock.patch.dict(os.environ, overrides):
+                self.assertFalse(detect.gnome_wayland_session(str(self.root)))
 
 
 class GnomeShellPidsForUid(unittest.TestCase):
@@ -618,7 +701,14 @@ class DetectClassFilter(unittest.TestCase):
     class (VGA 0x030000 / 3D 0x030200), a bound driver, and the DRM card
     with a /dev/dri device; every other PCI is skipped."""
 
-    def _run_detect(self, pci_class: str, driver_link: bool = True) -> detect.Detection:
+    def _run_detect(
+        self,
+        pci_class: str,
+        driver_link: bool = True,
+        *,
+        gnome_wayland: bool = True,
+        running_card: str | None = None,
+    ) -> detect.Detection:
         with (
             mock.patch(
                 "os.listdir",
@@ -638,7 +728,7 @@ class DetectClassFilter(unittest.TestCase):
             mock.patch("os.path.exists", return_value=True),
             mock.patch("gpu_switcher.detect.lspci_names", return_value={}),
             mock.patch(
-                "gpu_switcher.detect.running_primary", return_value=(None, None)
+                "gpu_switcher.detect.running_primary", return_value=(running_card, None)
             ),
             mock.patch(
                 "gpu_switcher.detect.managed_rule_status",
@@ -647,9 +737,18 @@ class DetectClassFilter(unittest.TestCase):
             mock.patch(
                 "gpu_switcher.detect.scan_rules", return_value=udev_rules.RuleScan()
             ),
-            mock.patch("gpu_switcher.detect.gnome_wayland_session", return_value=True),
+            mock.patch(
+                "gpu_switcher.detect.gnome_wayland_session", return_value=gnome_wayland
+            ),
         ):
             return detect.detect()
+
+    def test_detect_omits_foreign_shell_evidence_outside_native_gnome(self) -> None:
+        result = self._run_detect("0x030000", gnome_wayland=False, running_card="card1")
+
+        self.assertIsNone(result.running_card)
+        self.assertIsNone(result.session_start)
+        self.assertFalse(result.gpus[0].in_use)
 
     def test_detect_accepts_vga_compatible_class(self) -> None:
         result = self._run_detect("0x030000")

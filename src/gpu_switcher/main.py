@@ -17,7 +17,8 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("GLib", "2.0")
-from gi.repository import Gdk, GLib, Gtk  # pyright: ignore[reportAttributeAccessIssue]
+gi.require_version("GdkWayland", "4.0")
+from gi.repository import Gdk, GdkWayland, GLib, Gtk  # pyright: ignore[reportAttributeAccessIssue]
 
 from . import bus, decisions, detect, i18n
 from .core.connectors import DisplayState
@@ -227,7 +228,7 @@ class GpuSwitcherApp(Gtk.Application):
             return None
         warning = Gtk.Label(
             label=i18n._(
-                "Not running in a GNOME Wayland session - this build only supports GNOME."
+                "Read-only: switching requires a native GNOME Wayland session."
             )
         )
         warning.set_wrap(True)
@@ -550,9 +551,22 @@ class GpuSwitcherApp(Gtk.Application):
         assert self.detection is not None
         self._select_radio(self.saved_card)
 
+    def _window_is_wayland(self) -> bool:
+        return isinstance(self.window.get_display(), GdkWayland.WaylandDisplay)
+
+    def _recheck_action_session(self) -> bool:
+        if self.detection is None or not self.detection.gnome_wayland:
+            return False
+        if detect.gnome_wayland_session(window_is_wayland=self._window_is_wayland()):
+            return True
+        self._refresh()
+        return False
+
     def _do_apply(self, ok, target) -> None:
         if not ok:
             self._revert_selection()
+            return
+        if not self._recheck_action_session():
             return
         self._set_busy(True)
         locale = i18n._requested_language()
@@ -614,7 +628,7 @@ class GpuSwitcherApp(Gtk.Application):
         )
 
     def _do_reboot_now(self, ok) -> None:
-        if not ok:
+        if not ok or not self._recheck_action_session():
             return
         self._set_busy(True)
 
@@ -639,7 +653,7 @@ class GpuSwitcherApp(Gtk.Application):
         )
 
     def _do_logout(self, ok) -> None:
-        if not ok:
+        if not ok or not self._recheck_action_session():
             return
         self._set_busy(True)
         self._banner_show(i18n._("Logging out."), BannerKind.INFO)
@@ -684,9 +698,11 @@ class GpuSwitcherApp(Gtk.Application):
             if banner is not None:
                 self._banner_show(*banner)
 
+        window_is_wayland = self._window_is_wayland()
+
         def worker():
             try:
-                result = detect.detect()
+                result = detect.detect(window_is_wayland=window_is_wayland)
             except Exception as error:
                 # Never leave "Detecting…" forever: report the failure.
                 # (Captured before the except-block exit clears the binding.)

@@ -22,6 +22,9 @@ select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
 # UP031: %-formatting is used deliberately for gettext messages.
 ignore = ["E402", "E501", "RUF012", "UP031"]
 
+[tool.pyright]
+extraPaths = ["src"]
+
 [tool.mypy]
 files = ["src", "tests"]
 mypy_path = ["src"]

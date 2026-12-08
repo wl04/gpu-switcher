@@ -15,7 +15,8 @@ import dataclasses
 import enum
 import os
 import re
-import shutil
+import socket
+import struct
 import subprocess
 import time
 
@@ -412,29 +413,102 @@ def managed_rule_status(path: str = MANAGED_RULE) -> tuple[RuleState, str | None
 
 
 def is_gnome_wayland(
-    session_type: str, xdg_current_desktop: str, gnome_shell_present: bool
+    session_type: str, xdg_current_desktop: str, native_shell_peer: bool
 ) -> bool:
-    """True when the session is Wayland and the desktop is GNOME.
+    """Require native compositor evidence even when the desktop name is GNOME."""
+    desktop = xdg_current_desktop.split(":")[-1].casefold()
+    return (
+        session_type.casefold() == "wayland"
+        and desktop in ("", "gnome")
+        and native_shell_peer
+    )
 
-    The desktop is XDG_CURRENT_DESKTOP normalized (last colon-separated
-    component, casefolded, == "gnome"); when it is unset, gnome-shell
-    presence is the fallback (a GNOME Wayland session always runs
-    gnome-shell, and its absence is the only signal without the
-    variable).
-    """
-    if session_type.lower() != "wayland":
+
+def _peer_ids(connection: socket.socket) -> tuple[int, int]:
+    creds = connection.getsockopt(
+        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")
+    )
+    pid, uid, _ = struct.unpack("iII", creds)
+    return pid, uid
+
+
+def _display_peer(display: str, connected: bool) -> tuple[int, int] | None:
+    if not connected:  # A CLI process has no window or existing Wayland connection.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(1)
+            connection.connect(display)
+            return _peer_ids(connection)
+
+    # GDK can open a different display from WAYLAND_DISPLAY; its Wayland socket
+    # is not exposed by PyGObject. Require a live connection to the named peer.
+    try:
+        descriptors = os.listdir("/proc/self/fd")
+    except OSError:
+        return None
+    for fd in descriptors:
+        try:
+            if not os.readlink(f"/proc/self/fd/{fd}").startswith("socket:["):
+                continue
+            with socket.fromfd(
+                int(fd), socket.AF_UNIX, socket.SOCK_STREAM
+            ) as connection:
+                if connection.getpeername() == display:
+                    return _peer_ids(connection)
+        except OSError:
+            continue  # not a connected socket, or already closed
+    return None
+
+
+def _native_shell_peer(display: str, proc_root: str, *, connected: bool) -> bool:
+    """Check the server of this socket, not an installed or same-uid bystander."""
+    try:
+        peer = _display_peer(display, connected)
+        if peer is None:
+            return False
+        pid, uid = peer
+        if pid <= 0 or uid != os.getuid():
+            return False
+        proc = os.path.join(proc_root, str(pid))
+        if os.path.basename(os.readlink(f"{proc}/exe")) != "gnome-shell":
+            return False
+        argv = read_text(f"{proc}/cmdline").split("\x00")
+        if not argv[0] or any(
+            arg.partition("=")[0]
+            in ("--nested", "--headless", "--devkit", "--virtual-monitor")
+            for arg in argv[1:]
+        ):
+            return False
+        # A render node alone is also available to nested, software and offload clients.
+        with os.scandir(f"{proc}/fd") as descriptors:
+            for fd in descriptors:
+                try:
+                    if re.fullmatch(r"/dev/dri/card[0-9]+", os.readlink(fd.path)):
+                        return True
+                except FileNotFoundError:
+                    continue  # closed since scandir
+    except OSError:
+        return False  # absent/hidden peer information cannot authorize a session action
+    return False
+
+
+def gnome_wayland_session(
+    proc_root: str = "/proc", *, window_is_wayland: bool | None = None
+) -> bool:
+    """Verify the CLI's named display, or the window's already connected Wayland peer."""
+    if window_is_wayland is False:
         return False
-    if not xdg_current_desktop:
-        return gnome_shell_present
-    return xdg_current_desktop.split(":")[-1].casefold() == "gnome"
-
-
-def gnome_wayland_session() -> bool:
-    """Whether the current desktop session is GNOME on Wayland."""
+    display = os.environ.get("WAYLAND_DISPLAY")
+    if not display or "WAYLAND_SOCKET" in os.environ or "SSH_CONNECTION" in os.environ:
+        return False
+    if not os.path.isabs(display):
+        runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+        if not os.path.isabs(runtime):
+            return False
+        display = os.path.join(runtime, display)
     return is_gnome_wayland(
         os.environ.get("XDG_SESSION_TYPE", ""),
         os.environ.get("XDG_CURRENT_DESKTOP", ""),
-        shutil.which("gnome-shell") is not None,
+        _native_shell_peer(display, proc_root, connected=window_is_wayland is True),
     )
 
 
@@ -458,8 +532,8 @@ def configured_tag_applied(
     return tag_applied(card)
 
 
-def detect() -> Detection:
-    """Full detection snapshot used by the UI."""
+def detect(*, window_is_wayland: bool | None = None) -> Detection:
+    """Read the inventory and session state for a GTK display or a displayless CLI."""
     gpus = []
     try:
         entries = sorted(os.listdir("/sys/class/drm"))
@@ -493,7 +567,10 @@ def detect() -> Detection:
                 connected_displays=card_displays.connected_names,
             )
         )
-    running_card, running_card_error = running_primary()
+    native_session = gnome_wayland_session(window_is_wayland=window_is_wayland)
+    running_card, running_card_error = (
+        running_primary() if native_session else (None, None)
+    )
     rule_state, preferred = managed_rule_status()
     for g in gpus:
         g.in_use = g.card == running_card
@@ -507,9 +584,9 @@ def detect() -> Detection:
         # cannot be judged without root, and the helper refuses to write until it
         # has read every rule it is about to contradict.
         conflicts=scan_rules().conflicts,
-        gnome_wayland=gnome_wayland_session(),
+        gnome_wayland=native_session,
         rule_state=rule_state,
         rule_mtime=rule_mtime(),
-        session_start=session_start_time(),
+        session_start=session_start_time() if native_session else None,
         tag_applied=configured_tag_applied(gpus, preferred, rule_state),
     )
