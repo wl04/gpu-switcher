@@ -169,6 +169,14 @@ def startup_banner(
     cannot interpret, then a foreign rule setting the tag. None for a snapshot with
     nothing to resolve.
     """
+    if detection.rule_inactive and not detection.conflicts:
+        return (
+            i18n._(
+                "The saved GPU preference for %s is inactive. Resolve any conflicts and reapply it."
+            )
+            % detection.preferred_pci,
+            BannerKind.WARNING,
+        )
     unavailable_pci = configured_unavailable_pci(detection)
     if unavailable_pci is not None:
         return (

@@ -73,6 +73,12 @@ class DeriveState(unittest.TestCase):
         detection = _detection(preferred_pci=None, rule_mtime=None, running_card=None)
         self.assertIs(derive_state(detection, Outcome.idle), GpuState.UNKNOWN)
 
+    def test_derive_state_is_not_active_when_saved_rule_is_unpublished(self) -> None:
+        detection = _detection()
+        detection.rule_inactive = True
+
+        self.assertIs(derive_state(detection, Outcome.idle), GpuState.UNKNOWN)
+
     def test_derive_state_returns_active_when_running_card_matches_rule(self) -> None:
         detection = _detection(running_card="card2")
         self.assertIs(derive_state(detection, Outcome.idle), GpuState.ACTIVE)

@@ -411,8 +411,8 @@ class GpuSwitcherApp(Gtk.Application):
         lead = Gtk.Label(label=i18n._("Run in a terminal after reboot or login:"))
         lead.set_wrap(True)
         command = Gtk.Label(
-            label="journalctl -b0 /usr/bin/gnome-shell "
-            "| grep -E 'selected (as )?primary'"
+            label='journalctl -b "_UID=$(id -u)" '
+            "| grep -E 'GPU /dev/dri/card[0-9]+ selected (as )?primary'"
         )
         command.set_wrap(True)
         command.add_css_class("monospace")
@@ -477,7 +477,12 @@ class GpuSwitcherApp(Gtk.Application):
             self.selected_card == SELECTION_AUTO
             or self.selected_card in self.gpu_titles
         )
-        self.apply_btn.set_sensitive(actions and changed)
+        retry = (
+            self.detection.rule_inactive
+            and self.selected_card in self.gpu_titles
+            and not self.detection.conflicts
+        )
+        self.apply_btn.set_sensitive(actions and (changed or retry))
         saved = self.gpu_titles.get(self.saved_card or "") or (
             i18n._("System default (auto)")
             if self.saved_card == SELECTION_AUTO

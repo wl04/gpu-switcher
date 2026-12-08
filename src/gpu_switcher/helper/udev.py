@@ -14,8 +14,9 @@ import gi
 
 gi.require_version("Gio", "2.0")
 gi.require_version("GLib", "2.0")
-from gi.repository import Gio, GLib
+from gi.repository import Gio, GLib  # pyright: ignore[reportAttributeAccessIssue]
 
+from gpu_switcher.core.publication import PUBLICATION
 from gpu_switcher.core.udev import MUTTER_TAG, UDEVADM_STEP_TIMEOUT_S
 
 
@@ -43,6 +44,8 @@ type Cancellable = Gio.Cancellable
 
 # Absolute path, so a changed PATH cannot substitute another udevadm.
 UDEVADM = "/usr/bin/udevadm"
+# The NixOS package delegates only the DRM trigger to a fixed systemd unit.
+DRM_TRIGGER = [UDEVADM, "trigger", "--subsystem-match=drm", "--settle"]
 # Checked once per process by check_udevadm().
 _udevadm_available = None
 # Whether this udevadm understands `verify` (systemd 253+); None until the
@@ -255,7 +258,7 @@ def trigger_drm_async(on_done: OkDone, cancellable: Cancellable | None = None) -
         on_done(rc == 0)
 
     run_udev_async(
-        [UDEVADM, "trigger", "--subsystem-match=drm", "--settle"],
+        DRM_TRIGGER,
         on_run,
         cancellable,
     )
@@ -327,6 +330,16 @@ def refresh_udev_async(
     This is the chain core.udev budgets with SET_PRIMARY_STEP_COUNT; the
     `verify` step of a rule write runs before it, in rule_store.
     """
+    if PUBLICATION:
+        try:
+            if card is None:
+                PUBLICATION.withdraw()
+            else:
+                PUBLICATION.publish()
+        except OSError as exc:
+            print(f"udev rule publication failed: {exc}", file=sys.stderr)
+            on_done(RefreshState.FAILED)
+            return
     if not check_udevadm():
         print(
             "udev refresh: udevadm not available; refresh not verified",

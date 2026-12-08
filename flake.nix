@@ -10,10 +10,14 @@
       package = pkgs.callPackage ./nix/package.nix { };
     in
     {
+      nixosModules.default = import ./nix/module.nix;
       packages.${system} = {
         gpu-switcher = package;
         default = package;
       };
-      checks.${system}.installed = pkgs.callPackage ./nix/check-installed.nix { inherit package; };
+      checks.${system} = {
+        installed = pkgs.callPackage ./nix/check-installed.nix { inherit package; };
+        nixos-switching = pkgs.callPackage ./nix/check-switching.nix { };
+      };
     };
 }

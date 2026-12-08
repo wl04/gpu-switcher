@@ -21,6 +21,7 @@ import subprocess
 import time
 
 from gpu_switcher.core.connectors import DisplayState, displays
+from gpu_switcher.core.publication import PUBLICATION
 from gpu_switcher.core.udev import (
     MANAGED_RULE,
     is_display_gpu,
@@ -94,6 +95,7 @@ class Detection:
     # Whether udev currently carries the preferred-GPU tag on the configured card;
     # None when nothing was configured or udev could not be asked.
     tag_applied: bool | None = None
+    rule_inactive: bool = False
 
     def gpu_title(self, gpu: Gpu) -> str:
         """Disambiguate identical model aliases with their PCI address."""
@@ -240,7 +242,9 @@ def _process_tree(
     return tree
 
 
-def _journal_argv(pid: int, since: str | None, user_journal: bool) -> list[str]:
+def _journal_argv(
+    pid: int, since: str | None, user_journal: bool, executable: str = JOURNAL_UNIT
+) -> list[str]:
     """Ask one journal for this shell's messages.
 
     The executable match guards against a recycled pid, `-q` drops journalctl's
@@ -252,7 +256,7 @@ def _journal_argv(pid: int, since: str | None, user_journal: bool) -> list[str]:
     argv = ["journalctl"]
     if user_journal:
         argv.append("--user")
-    argv += ["-b", "-q", f"_PID={pid}", JOURNAL_UNIT, "-o", "cat"]
+    argv += ["-b", "-q", f"_PID={pid}", executable, "-o", "cat"]
     if since is not None:
         # Bounded to this shell: a previous session's choice must not answer
         # for the current one.
@@ -293,7 +297,9 @@ def _read_journal(argv: list[str], journal: str) -> tuple[list[str], str | None]
     return out.stdout.splitlines(), None
 
 
-def running_primary() -> tuple[str | None, str | None]:
+def running_primary(
+    peer: tuple[int, str] | None = None,
+) -> tuple[str | None, str | None]:
     """Card picked by gnome-shell in our session (e.g. 'card2'), and the
     error text when no journal could be read (None on success).
 
@@ -318,6 +324,9 @@ def running_primary() -> tuple[str | None, str | None]:
     """
     tree = _process_tree()
     pids = gnome_shell_pids_for_uid(tree, os.getuid())
+    if peer is not None and peer[0] not in pids:
+        # Linux may truncate the wrapped executable's comm; the socket identifies it.
+        pids.append(peer[0])
     if len(pids) != 1:
         return None, None
     pid = pids[0]
@@ -325,7 +334,10 @@ def running_primary() -> tuple[str | None, str | None]:
     errors: list[str] = []
     answered = False
     for user_journal, journal in ((True, "user"), (False, "system")):
-        lines, error = _read_journal(_journal_argv(pid, since, user_journal), journal)
+        argv = _journal_argv(
+            pid, since, user_journal, peer[1] if peer else JOURNAL_UNIT
+        )
+        lines, error = _read_journal(argv, journal)
         if error is not None:
             errors.append(error)
             continue
@@ -361,13 +373,6 @@ def process_start_time(
             except (ValueError, IndexError):
                 return None
     return None
-
-
-def session_start_time() -> float | None:
-    """Start time of our uid's single gnome-shell, or None when the
-    attribution is ambiguous (same scoping as running_primary)."""
-    pids = gnome_shell_pids_for_uid(_process_tree(), os.getuid())
-    return process_start_time(pids[0]) if len(pids) == 1 else None
 
 
 def rule_mtime(path: str = MANAGED_RULE) -> float | None:
@@ -459,57 +464,70 @@ def _display_peer(display: str, connected: bool) -> tuple[int, int] | None:
     return None
 
 
-def _native_shell_peer(display: str, proc_root: str, *, connected: bool) -> bool:
-    """Check the server of this socket, not an installed or same-uid bystander."""
+def _native_shell_peer(
+    display: str, proc_root: str, *, connected: bool
+) -> tuple[int, str] | None:
+    """Identify the server of this socket, not an installed or same-uid bystander."""
     try:
         peer = _display_peer(display, connected)
         if peer is None:
-            return False
+            return None
         pid, uid = peer
         if pid <= 0 or uid != os.getuid():
-            return False
+            return None
         proc = os.path.join(proc_root, str(pid))
-        if os.path.basename(os.readlink(f"{proc}/exe")) != "gnome-shell":
-            return False
+        executable = os.readlink(f"{proc}/exe")
+        if os.path.basename(executable) != "gnome-shell" and not re.fullmatch(
+            r"/nix/store/[a-z0-9]{32}-gnome-shell-[^/]+/bin/\.gnome-shell-wrapped",
+            executable,
+        ):
+            return None
         argv = read_text(f"{proc}/cmdline").split("\x00")
         if not argv[0] or any(
             arg.partition("=")[0]
             in ("--nested", "--headless", "--devkit", "--virtual-monitor")
             for arg in argv[1:]
         ):
-            return False
-        # A render node alone is also available to nested, software and offload clients.
+            return None
         with os.scandir(f"{proc}/fd") as descriptors:
             for fd in descriptors:
                 try:
                     if re.fullmatch(r"/dev/dri/card[0-9]+", os.readlink(fd.path)):
-                        return True
+                        return pid, executable
                 except FileNotFoundError:
-                    continue  # closed since scandir
+                    continue
     except OSError:
-        return False  # absent/hidden peer information cannot authorize a session action
-    return False
+        return None
+    return None
+
+
+def _session_peer(
+    proc_root: str = "/proc", *, window_is_wayland: bool | None = None
+) -> tuple[int, str] | None:
+    if window_is_wayland is False:
+        return None
+    display = os.environ.get("WAYLAND_DISPLAY")
+    if not display or "WAYLAND_SOCKET" in os.environ or "SSH_CONNECTION" in os.environ:
+        return None
+    if not os.path.isabs(display):
+        runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+        if not os.path.isabs(runtime):
+            return None
+        display = os.path.join(runtime, display)
+    if not is_gnome_wayland(
+        os.environ.get("XDG_SESSION_TYPE", ""),
+        os.environ.get("XDG_CURRENT_DESKTOP", ""),
+        True,
+    ):
+        return None
+    return _native_shell_peer(display, proc_root, connected=window_is_wayland is True)
 
 
 def gnome_wayland_session(
     proc_root: str = "/proc", *, window_is_wayland: bool | None = None
 ) -> bool:
-    """Verify the CLI's named display, or the window's already connected Wayland peer."""
-    if window_is_wayland is False:
-        return False
-    display = os.environ.get("WAYLAND_DISPLAY")
-    if not display or "WAYLAND_SOCKET" in os.environ or "SSH_CONNECTION" in os.environ:
-        return False
-    if not os.path.isabs(display):
-        runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-        if not os.path.isabs(runtime):
-            return False
-        display = os.path.join(runtime, display)
-    return is_gnome_wayland(
-        os.environ.get("XDG_SESSION_TYPE", ""),
-        os.environ.get("XDG_CURRENT_DESKTOP", ""),
-        _native_shell_peer(display, proc_root, connected=window_is_wayland is True),
-    )
+    """Whether the actual display peer is a native GNOME Wayland compositor."""
+    return _session_peer(proc_root, window_is_wayland=window_is_wayland) is not None
 
 
 def configured_tag_applied(
@@ -567,10 +585,9 @@ def detect(*, window_is_wayland: bool | None = None) -> Detection:
                 connected_displays=card_displays.connected_names,
             )
         )
-    native_session = gnome_wayland_session(window_is_wayland=window_is_wayland)
-    running_card, running_card_error = (
-        running_primary() if native_session else (None, None)
-    )
+    peer = _session_peer(window_is_wayland=window_is_wayland)
+    native_session = peer is not None
+    running_card, running_card_error = running_primary(peer) if peer else (None, None)
     rule_state, preferred = managed_rule_status()
     for g in gpus:
         g.in_use = g.card == running_card
@@ -587,6 +604,7 @@ def detect(*, window_is_wayland: bool | None = None) -> Detection:
         gnome_wayland=native_session,
         rule_state=rule_state,
         rule_mtime=rule_mtime(),
-        session_start=session_start_time() if native_session else None,
+        session_start=process_start_time(peer[0]) if peer else None,
         tag_applied=configured_tag_applied(gpus, preferred, rule_state),
+        rule_inactive=bool(PUBLICATION and preferred and not PUBLICATION.owns_live()),
     )
