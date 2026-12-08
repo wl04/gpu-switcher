@@ -31,12 +31,13 @@ testers.runNixOSTest {
     live = "/run/udev/rules.d/61-mutter-primary-gpu.rules"
     other_pci = "0000:00:13.0"
 
-    def tagged(address: str) -> str:
+    def tagged(address: str) -> bool:
         drm = f"/sys/bus/pci/devices/{address}/drm/card[0-9]*"
-        return f"udevadm info -q property {drm} | grep '^CURRENT_TAGS=.*:mutter-device-preferred-primary:'"
+        properties = machine.succeed(f"udevadm info -q property {drm}").splitlines()
+        assert "DEVTYPE=drm_minor" in properties, (address, properties)
+        tags = next((p.removeprefix("CURRENT_TAGS=") for p in properties if p.startswith("CURRENT_TAGS=")), "")
+        return "mutter-device-preferred-primary" in tags.split(":")
 
-    current = tagged(pci)
-    other = tagged(other_pci)
     bus = "com.github.wl04.gpu_switcher.Helper"
     obj = "/com/github/wl04/gpu_switcher/Helper"
 
@@ -55,7 +56,7 @@ testers.runNixOSTest {
     denied = call("denied", "SetPrimary", f"ss {pci} en")
     assert 'false "Authorization was denied' in denied, denied
     machine.succeed(f"test ! -e {live}")
-    machine.fail(current)
+    assert not tagged(pci)
     dropin = "/run/systemd/system/gpu-switcher-drm-trigger.service.d"
     machine.succeed(f"mkdir -p {dropin}; printf '[Service]\\nExecStart=\\nExecStart=/run/current-system/sw/bin/false\\n' > {dropin}/fail.conf; systemctl daemon-reload")
     partial = call("requester", "SetPrimary", f"ss {pci} en")
@@ -63,17 +64,15 @@ testers.runNixOSTest {
     machine.succeed(f"rm {dropin}/fail.conf; systemctl daemon-reload")
     applied = call("requester", "SetPrimary", f"ss {pci} en")
     assert applied.startswith('bssb true ') and applied.strip().endswith(' true'), applied
-    machine.succeed(current)
-    machine.fail(other)
+    assert tagged(pci) and not tagged(other_pci)
     moved = call("requester", "SetPrimary", f"ss {other_pci} en")
     assert moved.startswith('bssb true ') and moved.strip().endswith(' true'), moved
-    machine.succeed(other)
-    machine.fail(current)
+    assert tagged(other_pci) and not tagged(pci)
     restored = call("requester", "SetPrimary", f"ss {pci} en")
     assert restored.startswith('bssb true ') and restored.strip().endswith(' true'), restored
-    machine.fail(other)
+    assert tagged(pci) and not tagged(other_pci)
     reboot()
-    machine.succeed(current)
+    assert tagged(pci) and not tagged(other_pci)
 
     base = machine.succeed("readlink -f /run/current-system").strip()
     def switch(path: str) -> None:
@@ -82,23 +81,22 @@ testers.runNixOSTest {
     switch(base + "/specialisation/masked")
     masked = call("requester", "SetPrimary", f"ss {pci} en")
     assert masked.startswith('bssb false '), masked
-    machine.fail(current)
+    assert not tagged(pci)
     machine.succeed("gpu-switcher status | grep -F 'is inactive'")
     switch(base)
     applied = call("requester", "SetPrimary", f"ss {pci} en")
     assert applied.strip().endswith(' true'), applied
-    machine.succeed(current)
+    assert tagged(pci)
     switch(base + "/specialisation/disabled")
     machine.succeed(f"test ! -e {live}")
-    machine.fail(current)
+    assert not tagged(pci)
     switch(base)
-    machine.succeed(current)
+    assert tagged(pci)
     reset = call("requester", "SetAuto", "s en")
     assert reset.startswith('bsb true ') and reset.strip().endswith(' true'), reset
     reboot()
     machine.succeed(f"test ! -e {live}")
-    machine.fail(current)
-    machine.fail(other)
+    assert not tagged(pci) and not tagged(other_pci)
     machine.succeed(f"echo '# owned by the administrator' > {live}")
     switch(base + "/specialisation/disabled")
     machine.succeed(f"grep -Fx '# owned by the administrator' {live}")
