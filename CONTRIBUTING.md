@@ -30,30 +30,63 @@ Run before every commit:
 - `make test` — unit tests. Plain stdlib `unittest` (no test-framework
   dependencies); test names follow `Operation_Behavior_Context`.
 - `make lint` — ruff lint and format check.
-- `make lint-shell` — shellcheck over `tools/*.sh` and the maintainer scripts,
-  which run as root and under `/bin/sh`. `shellcheck` comes from the pinned
-  `shellcheck-py` wheel, so the gate is versioned like the Python tools.
+- `make lint-shell` — shellcheck over the build and desktop-test scripts and the
+  maintainer scripts, which run as root under `/bin/sh`. `shellcheck` comes from
+  the pinned `shellcheck-py` wheel, so the gate is versioned like the Python tools.
 - `make typecheck` — mypy over `src/` and `tests/`; `disallow_untyped_defs` is
   enforced for the pure modules (`core/*`, `cli`, `decisions`, `selection`,
   `state`, `gpu_state`, `i18n`, `detect`) and the test modules listed in
   `pyproject.toml`. The helper package and the GTK UI are checked for type errors
   only: PyGObject ships no stubs, so a Gio/Gtk annotation there documents the
   contract rather than constrains it.
-- `make coverage` — the same tests under coverage, failing below the floor in
-  `pyproject.toml`. Treat the floor as a ratchet: raise it when coverage goes up,
-  never lower it to make a red build green.
+- `make coverage` — run the unit tests under coverage. The floor in `pyproject.toml`
+  must pass even with the window-building tests skipped. Raise it when coverage
+  goes up; never lower it to make a red build green.
 - `make locale` — compile the gettext catalogs into the source tree.
 - `make package` — build the `.deb`.
 
-CI (`.github/workflows/ci.yml`) runs the tests under that coverage floor, lint,
-typecheck, both `.deb` builds with lintian, and `systemd-analyze verify` on the
-systemd unit.
+CI (`.github/workflows/ci.yml`) checks coverage both without a display and on
+Xvfb, checks lint and types, builds and lints both `.deb` packages, verifies the
+systemd unit, and runs the Docker desktop tests in a separate job.
 
 The window tests are gated by `GPU_SWITCHER_GUI_TESTS=1` and skipped without it:
 they assemble the real window, so they need a display, and a developer's live
-session is not where a test belongs. CI runs them on a virtual one:
-`xvfb-run -a` with the flag set. Locally:
-`GPU_SWITCHER_GUI_TESTS=1 xvfb-run -a make test` (needs `xvfb` installed).
+session is not where a test belongs. To run them on Xvfb with a private session bus:
+
+```sh
+GDK_BACKEND=x11 GPU_SWITCHER_GUI_TESTS=1 dbus-run-session -- xvfb-run -a make test
+```
+
+Use `make coverage` in place of `make test` for the same measured run as CI.
+
+## Unattended GNOME and Plasma tests
+
+```sh
+make test-desktops
+```
+
+This requires access to a Linux Docker daemon. The first build downloads Ubuntu
+26.04 and both desktop stacks. It builds and installs the checkout's `.deb` in
+one image, then runs two disposable containers in sequence. Neither desktop
+needs to be installed or running on the host.
+
+- **Real desktop checks:** GNOME Shell with a virtual monitor; KWin with a
+  virtual output and `plasmashell`. Each must publish a Wayland output and
+  answer its shell-specific D-Bus probe. The installed `gpu-switcher list` and
+  `status` run. A cold `gpu-switcher` launch must own its application bus name
+  and commit a buffer to its own Wayland toplevel. The window probe checks that
+  GPU detection finishes and the session is read-only: no running-GPU claim and
+  no Apply, Reset, logout or reboot dispatch.
+- **Simulated switching:** the same fixtures run against the installed package
+  on both desktops. They distinguish the selected, configured and running
+  cards, exercise pending activation and a missing configured GPU, and check
+  Apply and Reset against temporary rule files with mocked authorization and udev.
+
+The containers run as a non-root user with software rendering, private buses,
+a temporary home and no runtime network, host mounts or DRM devices. A failed
+probe or timeout fails the target and prints the desktop logs. No logout,
+reboot or physical seat is involved. This does **not** verify physical scanout,
+a GPU switch across login, or support for writing a KDE preference.
 
 ## End-to-end verification
 

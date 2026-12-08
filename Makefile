@@ -28,17 +28,25 @@ COVERAGE_IMPORT_CHECK := $(PYTHON) -c 'import coverage'
 test:
 	PYTHONPATH=src $(PYTHON) -m unittest discover -s tests -v
 
+# Each compositor gets a disposable container. Nothing is mounted from the host.
+test-desktops:
+	docker build -f tools/desktops/Dockerfile -t gpu-switcher-desktop-test .
+	@status=0; for desktop in gnome plasma; do \
+	  docker run --rm --init --network=none --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+	    --cap-drop=ALL --security-opt=no-new-privileges gpu-switcher-desktop-test "$$desktop" || status=1; \
+	done; exit "$$status"
+
 # Lint and check formatting (ruff; config in pyproject.toml).
 lint:
-	ruff check src tests
-	ruff format --check src tests
+	ruff check src tests tools/desktops/check_window.py
+	ruff format --check src tests tools/desktops/check_window.py
 
 # shellcheck over the shell that actually ships or runs the build: the tools a
 # maintainer types and the maintainer scripts, which run as root on every install
 # and under dash, not bash. Info-level style notes are tolerated; warnings and
 # above fail the build.
 lint-shell:
-	shellcheck --severity=warning tools/*.sh debian/postinst debian/postrm
+	shellcheck --severity=warning tools/*.sh tools/desktops/*.sh debian/postinst debian/postrm
 
 # Type-check (mypy; config in pyproject.toml).
 typecheck:
@@ -124,4 +132,4 @@ install:
 uninstall:
 	sudo apt remove gpu-switcher
 
-.PHONY: test lint lint-shell typecheck coverage locale man clean package install uninstall
+.PHONY: test test-desktops lint lint-shell typecheck coverage locale man clean package install uninstall
