@@ -3,7 +3,7 @@
 The GTK tests cover the selection draft, detected runtime and physical outputs,
 recovery paths, and session-dependent actions.
 
-The window tests need a display and skip without one; CI runs the suite under xvfb.
+Only the window-building tests require an explicitly enabled virtual display.
 """
 
 import contextlib
@@ -123,6 +123,116 @@ class RecheckOnReturn(unittest.TestCase):
         self.assertTrue(main.should_recheck(None, False))
 
 
+class ActionConfirmations(unittest.TestCase):
+    """Exercise the application callbacks without registering a window or contacting D-Bus."""
+
+    def setUp(self) -> None:
+        self.app = main.GpuSwitcherApp()
+        self.app.detection = _detection(
+            preferred_pci=CARD1_PCI,
+            rule_state=RuleState.VALID,
+        )
+        self.app.saved_card = CARD1
+        self.app.window = mock.Mock(spec=Gtk.ApplicationWindow)
+        self.app.window.get_display.return_value = mock.Mock(
+            spec=main.GdkWayland.WaylandDisplay
+        )
+        self.native_session = self.enterContext(
+            mock.patch.object(main.detect, "gnome_wayland_session", return_value=True)
+        )
+        self.bus = self.enterContext(mock.patch.object(main, "bus", spec_set=main.bus))
+        self.dialog = self.enterContext(
+            mock.patch.object(Gtk, "AlertDialog", spec_set=True)
+        ).return_value
+        self.refresh = self.enterContext(mock.patch.object(self.app, "_refresh"))
+
+    def answer(self, label: str) -> None:
+        self.dialog.choose.assert_called_once()
+        completed = self.dialog.choose.call_args.args[2]
+        self.dialog.choose.reset_mock()
+        buttons = self.dialog.set_buttons.call_args.args[0]
+        self.dialog.choose_finish.return_value = buttons.index(_text(label))
+        completed(self.dialog, None)
+
+    def test_apply_restores_saved_selection_without_dispatch_when_cancelled(
+        self,
+    ) -> None:
+        self.app.selected_card = CARD2
+        self.app.radios_by_gpu[CARD1] = mock.Mock(spec=Gtk.CheckButton)
+        self.app._on_apply(None)
+
+        self.answer("Cancel")
+
+        self.assertEqual(self.app.selected_card, CARD1)
+        self.assertEqual(self.bus.mock_calls, [])
+
+    def test_apply_reports_saved_rule_when_only_udev_refresh_fails(self) -> None:
+        self.app.selected_card = CARD2
+        self.app._on_apply(None)
+        self.bus.set_primary.assert_not_called()
+
+        self.answer("Apply")
+        self.bus.set_primary.assert_called_once_with(CARD2_PCI, mock.ANY, mock.ANY)
+        done = self.bus.set_primary.call_args.args[2]
+        done(True, "Rule saved; udev refresh failed", False, False)
+
+        self.assertIs(self.app.outcome, main.Outcome.success_refresh_failed)
+        self.refresh.assert_called_once()
+        text, kind = self.refresh.call_args.kwargs["banner"]
+        self.assertIn("Rule saved; udev refresh failed", text)
+        self.assertIs(kind, main.BannerKind.WARNING)
+
+    def test_reset_rechecks_configuration_when_helper_reply_is_lost(self) -> None:
+        self.app.selected_card = selection.SELECTION_AUTO
+        self.app._on_apply(None)
+
+        self.answer("Apply")
+        self.bus.set_auto.assert_called_once_with(mock.ANY, mock.ANY)
+        done = self.bus.set_auto.call_args.args[1]
+        done(False, "Connection lost", False, True)
+
+        self.assertIs(self.app.outcome, main.Outcome.unknown)
+        self.refresh.assert_called_once()
+        text, kind = self.refresh.call_args.kwargs["banner"]
+        self.assertIn("Connection lost", text)
+        self.assertIs(kind, main.BannerKind.WARNING)
+
+    def test_reboot_does_not_dispatch_when_second_confirmation_is_cancelled(
+        self,
+    ) -> None:
+        self.app._on_reboot(None)
+        self.answer("Reboot")
+
+        self.answer("Cancel")
+
+        self.assertEqual(self.bus.mock_calls, [])
+
+    def test_reboot_reports_denial_after_both_confirmations(self) -> None:
+        self.app._on_reboot(None)
+        self.answer("Reboot")
+        self.bus.reboot.assert_not_called()
+
+        self.answer("Reboot")
+        self.bus.reboot.assert_called_once()
+        done = self.bus.reboot.call_args.args[0]
+        with mock.patch.object(self.app, "_banner_show") as show:
+            done(False, "Authorization denied")
+
+        show.assert_called_once_with("Authorization denied", main.BannerKind.ERROR)
+        self.assertFalse(self.app._in_flight())
+
+    def test_logout_refuses_dispatch_when_session_is_lost_during_confirmation(
+        self,
+    ) -> None:
+        self.app._on_logout(None)
+        self.native_session.return_value = False
+
+        self.answer("Log out")
+
+        self.assertEqual(self.bus.mock_calls, [])
+        self.refresh.assert_called_once_with()
+
+
 class WindowBuildTest(unittest.TestCase):
     """The window assembled from a snapshot, with the decisions wired in.
 
@@ -146,7 +256,7 @@ class WindowBuildTest(unittest.TestCase):
                 "GPU_SWITCHER_GUI_TESTS=1 xvfb-run -a make test"
             )
         if not Gtk.init_check():
-            raise unittest.SkipTest("GTK could not open the display")
+            raise RuntimeError("GTK could not open the requested test display")
         # One application for the whole class: a second instance would fail to
         # export org.gtk.Application while the first still owns it on the bus.
         # Its detection thread gets a fixture instead of the machine.
@@ -155,10 +265,13 @@ class WindowBuildTest(unittest.TestCase):
         cls._stack.enter_context(patcher)
         cls.app = main.GpuSwitcherApp()
         cls.app.register()
+        if cls.app.get_is_remote():
+            cls._stack.close()
+            raise RuntimeError("The window tests need a private D-Bus session")
         cls.app.activate()
         if cls.app.window is None:
             cls._stack.close()
-            raise unittest.SkipTest("the application created no window")
+            raise RuntimeError("The application created no test window")
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -227,6 +340,8 @@ class WindowBuildTest(unittest.TestCase):
         self.wait_for_layout(
             lambda: (
                 details.get_height() > 0
+                and window.get_surface().get_height()
+                == window.measure(Gtk.Orientation.VERTICAL, window.get_width()).natural
                 and adjustment.get_upper() <= adjustment.get_page_size()
             )
         )
@@ -299,7 +414,10 @@ class WindowBuildTest(unittest.TestCase):
         self.build(_detection(gpus=[_gpu(name="AMD Navi 48 [Radeon Graphics]")]))
         self.app.radios_by_gpu[CARD1].set_active(True)
 
-        with mock.patch.object(main.bus, "set_primary") as send:
+        with (
+            mock.patch.object(main.detect, "gnome_wayland_session", return_value=True),
+            mock.patch.object(main.bus, "set_primary") as send,
+        ):
             self.app._do_apply(True, CARD1_PCI)
             target, _, done = send.call_args.args
             self.assertEqual(target, CARD1_PCI)
@@ -472,6 +590,64 @@ class WindowBuildTest(unittest.TestCase):
             self.banner_text(),
             _text("The selected GPU is no longer detected; re-checking…"),
         )
+
+    def test_confirmed_actions_send_nothing_when_session_is_read_only(self) -> None:
+        self.build(_detection(gnome_wayland=False))
+        with mock.patch.object(main, "bus") as bus:
+            self.app._do_apply(True, CARD2_PCI)
+            self.app._do_apply(True, selection.SELECTION_AUTO)
+            self.app._do_logout(True)
+            self.app._do_reboot_now(True)
+
+        self.assertEqual(bus.mock_calls, [])
+
+    def test_confirmed_apply_refreshes_to_read_only_when_native_display_is_lost(
+        self,
+    ) -> None:
+        self.build(_detection())
+        self.app.radios_by_gpu[CARD2].set_active(True)
+        read_only = _detection(gnome_wayland=False, running_card=None)
+        with (
+            mock.patch.object(main.detect, "gnome_wayland_session", return_value=False),
+            mock.patch.object(main.detect, "detect", return_value=read_only),
+            mock.patch.object(main.bus, "set_primary") as send,
+        ):
+            self.app._do_apply(True, CARD2_PCI)
+            self.wait_for_layout(lambda: self.app.detection is read_only)
+
+        send.assert_not_called()
+        self.assertFalse(self.app.apply_btn.get_sensitive())
+        self.assertIn(
+            _text("Read-only: switching requires a native GNOME Wayland session."),
+            _label_texts(self.app.window.get_child()),
+        )
+
+    def test_confirmed_logout_refuses_x11_window_with_native_wayland_environment(
+        self,
+    ) -> None:
+        self.build(_detection())
+        with (
+            mock.patch.object(
+                self.app.window,
+                "get_display",
+                return_value=mock.Mock(spec=main.Gdk.Display),
+            ),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_SESSION_TYPE": "wayland",
+                    "XDG_CURRENT_DESKTOP": "GNOME",
+                    "WAYLAND_DISPLAY": "/run/user/test/native",
+                },
+                clear=True,
+            ),
+            mock.patch.object(main.detect, "_native_shell_peer", return_value=True),
+            mock.patch.object(main.bus, "logout") as send,
+            mock.patch.object(self.app, "_refresh"),
+        ):
+            self.app._do_logout(True)
+
+        send.assert_not_called()
 
     def test_window_keeps_privileged_actions_off_outside_gnome_wayland(self) -> None:
         self.build(_detection(gnome_wayland=False))

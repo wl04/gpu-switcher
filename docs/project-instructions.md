@@ -1,0 +1,7 @@
+# Project instructions
+
+- Use the Python interpreter and pinned tools described in [Contributing](../CONTRIBUTING.md#setup). Run the [routine checks](../CONTRIBUTING.md#checks) for ordinary changes. Keep headless and private Xvfb coverage in CI; neither depends on Docker.
+- Reserve `make test-desktops` for ready, same-repository `release-candidate` PRs targeting `main`, or an explicit maintainer request. Do not make it a required check on every PR or trigger it on `main` pushes. Keep both compositor runs isolated from the host. Simulated switching is not evidence of a physical GPU switch.
+- Prepare version and changelog changes on the release PR before desktop verification. Publish only from clean `main` at `origin/main`, with a completed, successful desktop test for the **exact commit being tagged**. A skipped job, an earlier SHA, or an API failure cannot authorize publication. Keep the workflow and `tools/verify_desktop_run.py` in sync when changing what constitutes a passing run.
+- Build candidates locally from trusted `main`, not by executing a fetched PR tree. Only update an existing labeled release PR with the expected version-only changes. Keep Git and GitHub pointed at the same repository; recheck `origin/main` after hosted verification and before tagging.
+- Follow the [release runbook](../CONTRIBUTING.md#releasing). Test release changes with disposable Git remotes and simulated GitHub responses. Never use a production tag, release, or merge to exercise the tooling.
