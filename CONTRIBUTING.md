@@ -141,6 +141,12 @@ Expect `udev refresh: reload-rules, DRM trigger and tag check succeeded`.
 - Both paths build the same package; the version comes from the top entry of
   `debian/changelog`.
 
+For the x86-64 Linux Nix package, run `nix flake check -L`. Its installed-package
+check runs the CLI with a clean environment and imports GTK and the helper with
+the packaged isolated interpreter. It does not start the privileged service or
+exercise physical switching. Thanks to [remus-selea's packaging proposal](https://github.com/wl04/gpu-switcher/pull/1)
+for the Nix layout and runtime requirements.
+
 ## Releasing
 
 Use a clean checkout of `main` at the tip of `origin/main`, the development tools

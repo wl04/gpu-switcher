@@ -1,4 +1,5 @@
 *.deb
+/result
 build/
 dist/
 debian/gpu-switcher/

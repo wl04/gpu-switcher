@@ -58,6 +58,22 @@ sudo apt install ./gpu-switcher_<version>_all.deb
 `apt` resolves missing dependencies. To build the package yourself, see
 [CONTRIBUTING.md](CONTRIBUTING.md#packaging).
 
+### Nix (x86-64 Linux)
+
+From the checkout, with Nix flakes enabled:
+
+```sh
+nix build .#gpu-switcher
+./result/bin/gpu-switcher version
+./result/bin/gpu-switcher list
+./result/bin/gpu-switcher status
+```
+
+This installs nothing system-wide. The package includes GTK and the helper
+assets; building it does **not** register a system service or enable GPU
+switching on NixOS. NixOS activation and persistent switching are tracked in
+[#5](https://github.com/wl04/gpu-switcher/issues/5).
+
 ### Upgrading
 
 Restart the still-running helper so the fresh code takes over the D-Bus name:
