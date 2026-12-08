@@ -28,7 +28,11 @@ elif args[0] == 'api':
         import subprocess
         subprocess.run(['git', '--git-dir', str(root / 'origin.git'), 'update-ref',
                         'refs/heads/main', (root / 'advance-main').read_text()], check=True)
-    print(json.dumps(json.loads((root / 'api.json').read_text())[args[1]]))
+    response = json.loads((root / 'api.json').read_text())[args[1]]
+    if isinstance(response, list):
+        request_count = (root / 'calls').read_text().splitlines().count(json.dumps(args))
+        response = response[min(request_count - 1, len(response) - 1)]
+    print(json.dumps(response))
 elif args[:2] == ['label', 'list']:
     print('release-candidate')
 elif args[:2] == ['pr', 'list']:
@@ -81,7 +85,7 @@ class ReleaseTest(unittest.TestCase):
         tools = self.repo / "tools"
         tools.mkdir()
         shutil.copy(ROOT / "tools/release.sh", tools)
-        shutil.copy(ROOT / "tools/verify_desktop_run.py", tools)
+        shutil.copy(ROOT / "tools/verify_release_checks.py", tools)
         for name, content in {
             "debian/changelog": "gpu-switcher (0.1.0-1) unstable; urgency=low\n\n  * First.\n\n -- Tester <tester@example.invalid>  Mon, 01 Jun 2026 00:00:00 +0000\n",
             "debian/control": "Maintainer: Tester <tester@example.invalid>\n",
@@ -132,7 +136,11 @@ class ReleaseTest(unittest.TestCase):
         return [json.loads(line) for line in log.read_text().splitlines()]
 
     def record_run(
-        self, failure: str = "", *, event: str = "workflow_dispatch"
+        self,
+        failure: str = "",
+        *,
+        event: str = "workflow_dispatch",
+        ci_failure: str = "",
     ) -> None:
         sha = self.sha
         record = {
@@ -162,10 +170,58 @@ class ReleaseTest(unittest.TestCase):
         prefix = f"repos/{REPO}/actions"
         listing = f"{prefix}/workflows/{WORKFLOW}/runs?head_sha={sha}&per_page=1"
         jobs = f"{prefix}/runs/78/attempts/2/jobs"
-        responses = {
+        responses: dict[str, object] = {
             listing: {"workflow_runs": [] if failure == "missing run" else [record]},
             jobs: {"jobs": [job]},
         }
+        ci_listing = f"{prefix}/workflows/ci.yml/runs?head_sha={sha}&event=push&branch=main&per_page=1"
+        ci_record = {
+            **record,
+            "id": 79,
+            "run_attempt": 3,
+            "head_sha": "0" * 40 if ci_failure == "wrong run SHA" else sha,
+            "head_branch": "topic" if ci_failure == "wrong branch" else "main",
+            "head_repository": {
+                "full_name": "fork/gpu-switcher" if ci_failure == "fork" else REPO
+            },
+            "path": ".github/workflows/ci.yml",
+            "event": "pull_request" if ci_failure == "wrong event" else "push",
+            "status": "in_progress" if ci_failure == "unfinished run" else "completed",
+            "conclusion": "failure" if ci_failure == "failed run" else "success",
+        }
+        ci_jobs = [
+            {
+                "name": "packages",
+                "head_sha": sha,
+                "status": "completed",
+                "conclusion": "skipped"
+                if ci_failure == "skipped packages"
+                else "success",
+            },
+            {
+                "name": "nixos-switching",
+                "head_sha": "0" * 40 if ci_failure == "wrong job SHA" else sha,
+                "status": "completed",
+                "conclusion": "skipped" if ci_failure == "skipped vm" else "success",
+            },
+        ]
+        responses[ci_listing] = {
+            "workflow_runs": [] if ci_failure == "missing run" else [ci_record]
+        }
+        responses[f"{prefix}/runs/79/attempts/3/jobs"] = {
+            "jobs": ci_jobs[:1] if ci_failure == "missing vm" else ci_jobs,
+        }
+        if ci_failure == "API error":
+            del responses[ci_listing]
+        if ci_failure == "new attempt":
+            responses[ci_listing] = [
+                {"workflow_runs": [ci_record]},
+                {
+                    "workflow_runs": [
+                        {**ci_record, "run_attempt": 4, "status": "in_progress"}
+                    ]
+                },
+            ]
         (self.home / "api.json").write_text(json.dumps(responses))
 
     def test_prepare_refuses_existing_branch_without_a_candidate_pr(self) -> None:
@@ -276,12 +332,43 @@ class ReleaseTest(unittest.TestCase):
                     any(c[:2] == ["release", "create"] for c in self.calls())
                 )
 
+    def test_publish_refuses_to_tag_without_passing_ci_for_release_sha(self) -> None:
+        for failure in (
+            "missing run",
+            "wrong run SHA",
+            "wrong branch",
+            "fork",
+            "wrong event",
+            "unfinished run",
+            "failed run",
+            "skipped packages",
+            "skipped vm",
+            "missing vm",
+            "wrong job SHA",
+            "API error",
+            "new attempt",
+        ):
+            with self.subTest(failure=failure):
+                (self.home / "calls").unlink(missing_ok=True)
+                self.record_run(ci_failure=failure)
+
+                result = self.release("publish", "0.1.0-1", check=False)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("not verified", result.stderr)
+                self.assertEqual(self.git("tag"), "")
+                self.assertEqual(self.git("ls-remote", "--tags", "origin"), "")
+                self.assertFalse(
+                    any(c[:2] == ["release", "create"] for c in self.calls())
+                )
+
     def test_publish_checks_hosted_result_without_tagging_in_dry_run(self) -> None:
         self.record_run(event="push")
 
         self.release("publish", "0.1.0-1", "--dry-run")
 
         self.assertTrue(any("/attempts/2/jobs" in a for c in self.calls() for a in c))
+        self.assertTrue(any("/attempts/3/jobs" in a for c in self.calls() for a in c))
         self.assertEqual(self.git("ls-remote", "--tags", "origin"), "")
         self.assertEqual(self.git("tag"), "")
 

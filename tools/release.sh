@@ -159,7 +159,7 @@ open_candidate() {
     printf 'Prepared %s at %s (PR #%s)\n' "$branch" "$tip" "$number"
   else
     gh pr create --repo "$repo" --base main --head "$branch" --draft --label "$label" \
-      --title "Release $version" --body 'Review the version and changelog before merging. The desktop preflight runs on the merged commit before publication.'
+      --title "Release $version" --body 'Review the version and changelog before merging. Routine CI and desktop preflight must pass on the merged commit before publication.'
   fi
 }
 
@@ -171,7 +171,7 @@ if [[ $mode == prepare ]]; then
 fi
 
 check_and_build
-python3 tools/verify_desktop_run.py "$repo" "$commit"
+python3 tools/verify_release_checks.py "$repo" "$commit"
 
 digest=$(sha256sum < "$scratch/$asset")
 digest=${digest%% *}
