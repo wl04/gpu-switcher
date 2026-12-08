@@ -352,10 +352,10 @@ gpu-switcher/
 │   ├── screenshot.sh                  # render the window to PNG in a language
 │   ├── screenshot.py                  # the GTK render that script drives
 │   ├── verify-helper-sandbox.sh       # probe the unit's sandbox on a real system
-│   └── release.sh                     # release: bump version, changelog,
-│                                      #   checks, build, lintian, commit,
-│                                      #   GitHub release
-├── .github/workflows/ci.yml
+│   ├── release.sh                     # prepare a release PR; publish a verified SHA
+│   └── verify_desktop_run.py          # check GitHub's desktop run, job and step
+├── .github/workflows/ci.yml           # routine checks on PRs and main
+├── .github/workflows/desktop-preflight.yml  # release candidates and manual runs
 ├── docs/screenshot.png
 ├── Makefile  pyproject.toml  requirements-dev.txt
 ├── DESIGN.md                       # this file
@@ -401,9 +401,9 @@ gpu-switcher/
   public releases. The top entry of `debian/changelog` is the single
   source of truth (per Debian policy, `debian/control` has no `Version:`).
 - `gpu_switcher.__version__` (what `gpu-switcher version` prints) and
-  `pyproject.toml` carry the upstream part, kept equal by `tools/release.sh`
-  rewriting both from the changelog; a test compares them, so a hand-edited
-  release cannot drift silently.
+  `pyproject.toml` carry the upstream part. Release preparation synchronizes
+  both before desktop verification; publication tags the tested commit without
+  changing its files. See [Releasing](CONTRIBUTING.md#releasing).
 - **Revision `-NN`**: bumped by every public release.
 - **Patch (`0.1.0 → 0.1.1`)**: bug fixes, hardening, and maintenance
   only — no new user-facing features, no breaking changes.

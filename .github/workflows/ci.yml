@@ -22,7 +22,7 @@ jobs:
       - name: System dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-gi libgtk-4-dev gettext python3-pip xvfb
+          sudo apt-get install -y python3-gi libgtk-4-dev gettext python3-pip xvfb dpkg-dev
       - name: Check Python version
         run: python3 -c 'import sys; assert sys.version_info >= (3, 12), f"need 3.12, got {sys.version}"'
       - name: Pinned dev tools
@@ -39,16 +39,6 @@ jobs:
         run: make lint-shell
       - name: Type check
         run: make typecheck
-
-  desktops:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Software-only GNOME and Plasma preflight
-        run: make test-desktops
 
   packages:
     runs-on: ubuntu-latest

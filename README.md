@@ -141,8 +141,10 @@ or reboot. Architecture details are in [DESIGN.md](DESIGN.md).
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, checks and the
-release process, and [ROADMAP.md](ROADMAP.md) for planned work.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and routine CI.
+The [release process](CONTRIBUTING.md#releasing) runs the packaged app under
+GNOME and Plasma for release candidates, or on a maintainer's explicit request.
+Planned work is in [ROADMAP.md](ROADMAP.md).
 
 ## License
 

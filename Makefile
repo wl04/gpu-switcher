@@ -38,8 +38,8 @@ test-desktops:
 
 # Lint and check formatting (ruff; config in pyproject.toml).
 lint:
-	ruff check src tests tools/desktops/check_window.py
-	ruff format --check src tests tools/desktops/check_window.py
+	ruff check src tests tools/desktops/check_window.py tools/verify_desktop_run.py
+	ruff format --check src tests tools/desktops/check_window.py tools/verify_desktop_run.py
 
 # shellcheck over the shell that actually ships or runs the build: the tools a
 # maintainer types and the maintainer scripts, which run as root on every install

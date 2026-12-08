@@ -18,8 +18,8 @@ Thanks for helping out. This page covers building, testing and releasing
   `--system-site-packages` is required, not a convenience: the tests import `gi`
   from the system dist-packages. `make` uses `.venv/bin/python` when it exists and
   the system `python3` otherwise (that is what CI runs).
-- A gate whose tool is missing fails with the name of the tool, and
-  `tools/release.sh` checks all of them before it touches `debian/changelog`.
+- The release tests use Git and `dpkg-parsechangelog` (`dpkg-dev`) with temporary
+  local remotes. They do not need Docker, GitHub credentials, or network access.
 - gettext catalogs (`po/`) compile with `msgfmt` (build-time `gettext`
   dependency).
 
@@ -45,9 +45,9 @@ Run before every commit:
 - `make locale` — compile the gettext catalogs into the source tree.
 - `make package` — build the `.deb`.
 
-CI (`.github/workflows/ci.yml`) checks coverage both without a display and on
-Xvfb, checks lint and types, builds and lints both `.deb` packages, verifies the
-systemd unit, and runs the Docker desktop tests in a separate job.
+On every PR and push to `main`, [routine CI](.github/workflows/ci.yml) checks
+coverage without a display and on Xvfb, lint, types, both `.deb` builds, lintian
+and the systemd unit. It does **not** allocate a desktop runner.
 
 The window tests are gated by `GPU_SWITCHER_GUI_TESTS=1` and skipped without it:
 they assemble the real window, so they need a display, and a developer's live
@@ -60,6 +60,17 @@ GDK_BACKEND=x11 GPU_SWITCHER_GUI_TESTS=1 dbus-run-session -- xvfb-run -a make te
 Use `make coverage` in place of `make test` for the same measured run as CI.
 
 ## Unattended GNOME and Plasma tests
+
+[Desktop preflight](.github/workflows/desktop-preflight.yml) runs automatically
+only on a **non-draft, same-repository PR into `main` labeled `release-candidate`**.
+Marking it ready, adding the label to an already-ready PR, reopening it, or
+pushing another candidate commit tests the PR **head SHA**, not GitHub's synthetic
+merge commit. Superseded runs for that PR are canceled. Ordinary PRs, draft PRs
+and `main` pushes start no Docker runner.
+
+Maintainers can test any branch explicitly with
+`gh workflow run desktop-preflight.yml --ref BRANCH` once the workflow exists
+on the default branch. To run exactly the same harness locally:
 
 ```sh
 make test-desktops
@@ -132,24 +143,62 @@ Expect `udev refresh: reload-rules, DRM trigger and tag check succeeded`.
 
 ## Releasing
 
-`tools/release.sh <version> <changelog-bullets-file> [--dry-run]` checks the gate
-tools, runs the tests, lint, shellcheck, type and coverage checks and the catalog
-compile, builds and lints the `.deb`, and only then prepends the changelog entry
-(the version's source of truth; urgency from `$URGENCY`, default `low`), syncs
-`pyproject.toml` and `gpu_switcher.__version__`, commits, tags, pushes both and
-creates the GitHub release on that tag. A run that fails before the commit puts
-those three files back, so an aborted release leaves no half-version in the tree.
+Use a clean checkout of `main` at the tip of `origin/main`, the development tools
+above, `gettext`, `dpkg-dev`, `lintian`, and `gh` authenticated for `origin`.
+`origin` must have one effective push URL, identical to its fetch URL. The
+version includes the Debian revision (e.g. `0.6.0-1`).
 
-- Keep the bullets file outside the repository (`../release-notes/`): the package
-  build runs `make clean`, which removes `build/`. Each bullet is one line
-  starting with `  * `.
-- The tag `v<version>` is annotated and carries the sha256 of the `.deb` the
-  release published, so a checkout can tell which artifact a release shipped.
-  `gh release create` would make the tag on the server, where the local
-  repository never has it. Earlier releases carry lightweight tags.
-- A version whose tag already exists, locally or on `origin`, is refused: the tag
-  is the claim that a version was released.
-- Run with `--dry-run` first; the working tree must be clean.
+1. **Prepare the candidate.** Put the changelog bullets in a file outside the
+   checkout, one `  * ` bullet per line. Run:
+
+   ```sh
+   tools/release.sh prepare 0.6.0-1 ../release-notes/bullets.txt --dry-run
+   tools/release.sh prepare 0.6.0-1 ../release-notes/bullets.txt
+   ```
+
+   In a disposable worktree, `prepare` writes the top `debian/changelog` entry
+   (`URGENCY` defaults to `low`), syncs the upstream versions in `pyproject.toml`
+   and `src/gpu_switcher/__init__.py`, runs the fast checks, builds and lints the
+   `.deb`. A dry run is offline; the live command pushes `release/<version>`
+   and opens a **draft** PR into `main` with the `release-candidate` label
+   (created if absent). Rerun with revised bullets to update the same open,
+   labeled PR. Automatic updates require the candidate to contain current `main`
+   plus only the version and release-note edits. If the branch already exists
+   without that PR, or has other changes, inspect it rather than overwriting it.
+   A dry run previews local sources without inspecting remote branches. Neither
+   form pushes `main`, creates a tag, or publishes a release.
+
+2. **Review the candidate.** Mark the PR ready when the version and contents are
+   final. Wait for the desktop job to run and pass on the current head before
+   merging. A skipped job is not release evidence.
+
+3. **Verify the commit to publish.** Update local `main` with `git pull --ff-only`.
+   If the merge, squash, or rebase produced a different SHA, run the desktop
+   workflow on the final `main` and wait for it. A green PR for another SHA does
+   not qualify:
+
+   ```sh
+   gh workflow run desktop-preflight.yml --ref main
+   gh run list --workflow desktop-preflight.yml --commit "$(git rev-parse HEAD)"
+   ```
+
+4. **Publish.** Both commands rebuild and lint the package from committed files
+   and require the latest `desktop-preflight.yml` run for that exact SHA to be
+   completed and successful, including its `desktops` job and SHA-specific test
+   step. Missing, skipped, failed or unreadable results stop publication. The
+   publish dry run **does** read GitHub; it creates no tag or release.
+
+   ```sh
+   tools/release.sh publish 0.6.0-1 --dry-run
+   tools/release.sh publish 0.6.0-1
+   ```
+
+   The live command tags that commit as `v<version>`, records the asset's SHA-256
+   in the annotation, pushes only that tag, and attaches the `.deb` to the GitHub
+   release. There is no post-check version commit. A copy of the built package is
+   kept at `../gpu-switcher_<version>_all.deb`. If publication stops after tagging,
+   inspect the tag and compare that file's checksum before finishing the upload;
+   never move or replace a release tag.
 
 ## Conventions
 

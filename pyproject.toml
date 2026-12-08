@@ -26,7 +26,7 @@ ignore = ["E402", "E501", "RUF012", "UP031"]
 extraPaths = ["src"]
 
 [tool.mypy]
-files = ["src", "tests"]
+files = ["src", "tests", "tools/verify_desktop_run.py"]
 mypy_path = ["src"]
 ignore_missing_imports = true
 # Resolve modules as gpu_switcher.* (via mypy_path), not as top-level duplicates.
@@ -57,6 +57,7 @@ module = [
     "test_i18n",
     "test_main",
     "test_rule_store",
+    "test_release",
     "test_selection",
     "test_state",
     "test_udev_rules",
