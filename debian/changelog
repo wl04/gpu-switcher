@@ -1,3 +1,12 @@
+gpu-switcher (0.6.0-1) unstable; urgency=low
+
+  * Add a native Nix package for x86-64 Linux.
+  * Add a NixOS module for persistent GPU selection on GNOME Wayland.
+  * Wait for late-probing GPUs before restoring the saved NixOS preference.
+  * NixOS persistence is VM-tested; physical cold-boot validation is pending.
+
+ -- wl04 <wl04@users.noreply.github.com>  Sun, 13 Dec 2026 03:05:56 +0000
+
 gpu-switcher (0.5.1-1) unstable; urgency=low
 
   * Report the running GPU only on a verified native GNOME Wayland display.
