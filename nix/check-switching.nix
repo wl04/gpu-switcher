@@ -7,7 +7,42 @@ testers.runNixOSTest {
     imports = [ gpuSwitcherModule ];
     services.gpu-switcher.enable = true;
     virtualisation.qemu.options = [ "-vga none" "-device VGA,addr=12.0" "-device VGA,addr=13.0" ];
-    boot.kernelModules = [ "bochs" ];
+    boot.blacklistedKernelModules = [ "bochs" ];
+    systemd.services.load-bochs = {
+      wantedBy = [ "multi-user.target" ];
+      path = [ pkgs.kmod pkgs.systemd ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        TimeoutStartSec = 20;
+      };
+      script = ''
+        if test -f /var/lib/gpu-switcher/61-mutter-primary-gpu.rules; then
+          # Release the driver only after restore has looked for the absent card.
+          until journalctl -b -u gpu-switcher-preference.service --no-pager -o cat \
+              | grep -Fx 'Waiting for saved GPU 0000:00:12.0 to become ready.' >/dev/null; do
+            sleep 0.05
+          done
+          test ! -e /sys/bus/pci/devices/0000:00:12.0/driver
+        fi
+        modprobe bochs
+      '';
+    };
+    systemd.services.display-manager = {
+      wantedBy = [ "multi-user.target" ];
+      path = [ pkgs.systemd ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        if test -f /var/lib/gpu-switcher/61-mutter-primary-gpu.rules; then
+          # Observe the real udev tag at display-manager startup, not later in the test.
+          udevadm info -q property /sys/bus/pci/devices/0000:00:12.0/drm/card[0-9]* \
+            | grep '^CURRENT_TAGS=' | grep -F ':mutter-device-preferred-primary:'
+        fi
+      '';
+    };
     users.users.requester.isNormalUser = true;
     users.users.denied.isNormalUser = true;
     security.polkit.extraConfig = ''
@@ -72,6 +107,8 @@ testers.runNixOSTest {
     assert restored.startswith('bssb true ') and restored.strip().endswith(' true'), restored
     assert tagged(pci) and not tagged(other_pci)
     reboot()
+    machine.wait_for_unit("load-bochs.service")
+    machine.wait_for_unit("display-manager.service")
     assert tagged(pci) and not tagged(other_pci)
 
     base = machine.succeed("readlink -f /run/current-system").strip()
