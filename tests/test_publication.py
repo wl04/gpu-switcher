@@ -40,12 +40,44 @@ class PublicationTest(unittest.TestCase):
             self.rule.publish()
         self.assertEqual(self.rule.live.read_text(), self.text)
 
-    def test_restore_keeps_choice_dormant_when_gpu_is_missing(self) -> None:
+    def test_restore_keeps_choice_dormant_when_gpu_times_out(self) -> None:
         self.rule.publish()
-        with patch("gpu_switcher.helper.lifecycle.resolve_gpu", return_value=None):
-            self.assertTrue(restore(self.rule))
+        with (
+            patch("gpu_switcher.helper.lifecycle.resolve_gpu", return_value=None),
+            patch("gpu_switcher.helper.lifecycle.monotonic", side_effect=[0, 0, 5]),
+            patch("gpu_switcher.helper.lifecycle.sleep"),
+        ):
+            changed = restore(self.rule)
 
+        self.assertTrue(changed)
         self.assertFalse(self.rule.live.exists())
+        self.assertEqual(self.rule.saved.read_text(), self.text)
+
+    def test_restore_skips_hardware_wait_when_choice_is_absent(self) -> None:
+        self.rule.saved.unlink()
+        with patch("gpu_switcher.helper.lifecycle.resolve_gpu") as resolve:
+            changed = restore(self.rule)
+
+        self.assertFalse(changed)
+        resolve.assert_not_called()
+
+    def test_restore_preserves_foreign_rule_when_late_gpu_has_conflict(self) -> None:
+        self.rule.live.write_text("# administrator rule\n")
+        with (
+            patch(
+                "gpu_switcher.helper.lifecycle.resolve_gpu",
+                side_effect=[None, ("card0", "1234", "5678")],
+            ),
+            patch("gpu_switcher.helper.lifecycle.sleep"),
+            patch(
+                "gpu_switcher.helper.lifecycle.scan_rules",
+                return_value=RuleScan(conflicts=[str(self.rule.live)]),
+            ),
+        ):
+            changed = restore(self.rule)
+
+        self.assertFalse(changed)
+        self.assertEqual(self.rule.live.read_text(), "# administrator rule\n")
         self.assertEqual(self.rule.saved.read_text(), self.text)
 
     def test_restore_withdraws_malformed_rule_without_blocking_repair(self) -> None:
@@ -75,3 +107,17 @@ class PublicationTest(unittest.TestCase):
 
         self.assertTrue(self.rule.owns_live())
         self.assertEqual(self.rule.live.read_text(), self.text)
+
+    def test_restore_publishes_saved_choice_when_gpu_becomes_ready(self) -> None:
+        with (
+            patch(
+                "gpu_switcher.helper.lifecycle.resolve_gpu",
+                side_effect=[None, ("card0", "1234", "5678")],
+            ) as resolve,
+            patch("gpu_switcher.helper.lifecycle.sleep"),
+        ):
+            changed = restore(self.rule)
+
+        self.assertTrue(changed)
+        self.assertEqual(self.rule.live.read_text(), self.text)
+        self.assertEqual({call.args for call in resolve.call_args_list}, {(self.pci,)})

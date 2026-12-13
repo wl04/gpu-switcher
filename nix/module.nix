@@ -31,8 +31,7 @@ in {
     systemd.services.gpu-switcher-preference = {
       wantedBy = [ "multi-user.target" ];
       before = [ "display-manager.service" ];
-      after = [ "systemd-tmpfiles-setup.service" "systemd-udev-settle.service" ];
-      wants = [ "systemd-udev-settle.service" ];
+      after = [ "systemd-tmpfiles-setup.service" ];
       restartTriggers = [ config.environment.etc."udev/rules.d".source ];
       serviceConfig = ruleSandbox // {
         Type = "oneshot";
