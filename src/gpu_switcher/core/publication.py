@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from gpu_switcher._install_config import NIXOS_MODULE
+
 
 @dataclass(frozen=True)
 class RulePublication:
@@ -52,14 +54,13 @@ class RulePublication:
         return True
 
 
-# Only the NixOS module's package supplies a runtime publication layout.
-PUBLISH_RUNTIME_RULE = False
+# Only the module-integrated package publishes a runtime rule.
 PUBLICATION = (
     RulePublication(
         Path("/var/lib/gpu-switcher/61-mutter-primary-gpu.rules"),
         Path("/run/udev/rules.d/61-mutter-primary-gpu.rules"),
         Path("/run/udev/rules.d/.gpu-switcher/owned-link"),
     )
-    if PUBLISH_RUNTIME_RULE
+    if NIXOS_MODULE
     else None
 )

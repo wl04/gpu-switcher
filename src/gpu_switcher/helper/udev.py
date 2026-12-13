@@ -16,6 +16,7 @@ gi.require_version("Gio", "2.0")
 gi.require_version("GLib", "2.0")
 from gi.repository import Gio, GLib  # pyright: ignore[reportAttributeAccessIssue]
 
+from gpu_switcher._install_config import SYSTEMD_BIN_DIR
 from gpu_switcher.core.publication import PUBLICATION
 from gpu_switcher.core.udev import MUTTER_TAG, UDEVADM_STEP_TIMEOUT_S
 
@@ -43,9 +44,13 @@ type Cancellable = Gio.Cancellable
 
 
 # Absolute path, so a changed PATH cannot substitute another udevadm.
-UDEVADM = "/usr/bin/udevadm"
-# The NixOS package delegates only the DRM trigger to a fixed systemd unit.
-DRM_TRIGGER = [UDEVADM, "trigger", "--subsystem-match=drm", "--settle"]
+UDEVADM = f"{SYSTEMD_BIN_DIR}/udevadm"
+# The NixOS module delegates only the DRM trigger to a fixed systemd unit.
+DRM_TRIGGER = (
+    [f"{SYSTEMD_BIN_DIR}/systemctl", "start", "gpu-switcher-drm-trigger.service"]
+    if PUBLICATION is not None
+    else [UDEVADM, "trigger", "--subsystem-match=drm", "--settle"]
+)
 # Checked once per process by check_udevadm().
 _udevadm_available = None
 # Whether this udevadm understands `verify` (systemd 253+); None until the
