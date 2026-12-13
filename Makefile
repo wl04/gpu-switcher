@@ -8,6 +8,8 @@ SHELL := /bin/bash
 CHANGELOG := debian/changelog
 PREFIX ?= /usr
 PYTHON_SITE ?= $(PREFIX)/lib/python3/dist-packages
+export HELPER_PYTHON ?= /usr/bin/python3
+HELPER_EXEC := $(HELPER_PYTHON) -I -B -m gpu_switcher.helper
 
 # The languages the project ships are the .po files sitting in po/: adding a
 # translation means adding a file, not editing this build (or the packaging
@@ -96,6 +98,9 @@ package:
 install:
 	@test -n "$(DESTDIR)" || { echo "error: install requires DESTDIR=…"; exit 1; }
 	@test -n "$(LANGUAGES)" || { echo "error: no po/gpu-switcher-<lang>.po found" >&2; exit 1; }
+	@[[ "$$HELPER_PYTHON" =~ ^/[-./_+[:alnum:]]+$$ ]] || { \
+	  echo "error: invalid HELPER_PYTHON; use a simple absolute interpreter path" >&2; exit 1; \
+	}
 	for lang in $(LANGUAGES); do \
 	  catalog="$(DESTDIR)$(PREFIX)/share/gpu-switcher/locale/$$lang/LC_MESSAGES"; \
 	  install -d "$$catalog" && msgfmt -o "$$catalog/gpu-switcher.mo" "po/gpu-switcher-$$lang.po" || exit 1; \
@@ -111,9 +116,11 @@ install:
 	# D-Bus activation: service file (name <service>.service) plus the
 	# system-bus policy that lets root own the helper's name.
 	install -D -m 0644 data/dbus/com.github.wl04.gpu_switcher.Helper.service $(DESTDIR)$(PREFIX)/share/dbus-1/system-services/com.github.wl04.gpu_switcher.Helper.service
+	sed -i -E 's|^[[:blank:]]*Exec[[:blank:]]*=.*|Exec=$(HELPER_EXEC)|' "$(DESTDIR)$(PREFIX)/share/dbus-1/system-services/com.github.wl04.gpu_switcher.Helper.service"
 	install -D -m 0644 data/dbus/system.d/com.github.wl04.gpu_switcher.Helper.conf $(DESTDIR)$(PREFIX)/share/dbus-1/system.d/com.github.wl04.gpu_switcher.Helper.conf
 	# systemd unit for the helper (D-Bus activation via SystemdService=).
 	install -D -m 0644 debian/gpu-switcher-helper.service $(DESTDIR)$(PREFIX)/lib/systemd/system/gpu-switcher-helper.service
+	sed -i -E 's|^[[:blank:]]*ExecStart[[:blank:]]*=.*|ExecStart=$(HELPER_EXEC)|' "$(DESTDIR)$(PREFIX)/lib/systemd/system/gpu-switcher-helper.service"
 	# Debian docs: copyright stays plain text (dh_installdocs/dh_compress and
 	# the plain build handle the changelog and man page).
 	install -D -m 0644 debian/copyright $(DESTDIR)$(PREFIX)/share/doc/gpu-switcher/copyright

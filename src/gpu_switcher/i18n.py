@@ -12,17 +12,14 @@ import gettext
 import os
 from collections.abc import Callable
 
+from gpu_switcher._install_config import INSTALLED_LOCALE_DIR as INSTALLED_LOCALE_DIR
+
 APP_NAME = "gpu-switcher"
 
 # One locale's translation function: text in, text out. The app uses the one for
 # its own environment; the helper builds one per call from the locale the caller
 # supplies and passes it to the reply composition.
 type Translator = Callable[[str], str]
-
-# The catalog directory an installed system ships. A source checkout has none,
-# so localedirs() also consults the tree next to this module — the helper uses
-# the same lookup.
-INSTALLED_LOCALE_DIR = "/usr/share/gpu-switcher/locale"
 
 
 def localedirs() -> list[str]:
